@@ -1,0 +1,102 @@
+{
+  "demo": true,
+  "updated": null,
+  "partial": false,
+  "rows": [
+    {
+      "id": "demo1",
+      "ticker": "DEMO-A",
+      "company": "가상 바이오테크",
+      "form": "424B5",
+      "date": "2026-12-02T12:30:00Z",
+      "matches": [
+        {
+          "category": "ATM",
+          "evidence": "Illustrative text only: up to $5 million through an at-the-market offering program.",
+          "evidence_ko": "가상 예시: 시장가 발행(ATM) 프로그램을 통해 최대 500만 달러를 조달할 수 있습니다.",
+          "facts": [
+            {
+              "label": "발행 한도 후보",
+              "value": "$5 million",
+              "source": "Illustrative text only: up to $5 million through an at-the-market offering program."
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "demo2",
+      "ticker": "DEMO-B",
+      "company": "가상 로보틱스",
+      "form": "8-K",
+      "date": "2026-12-02T10:30:00Z",
+      "matches": [
+        {
+          "category": "주식 병합",
+          "evidence": "Illustrative text only: proposed 1-for-20 reverse stock split, effective on December 15, 2026, subject to conditions.",
+          "evidence_ko": "가상 예시: 2026년 12월 15일 시행 예정인 20주를 1주로 합치는 주식 병합 제안입니다. 조건이 적용됩니다.",
+          "facts": [
+            {
+              "label": "병합 비율 후보",
+              "value": "1-for-20",
+              "source": "Illustrative text only: proposed 1-for-20 reverse stock split, effective on December 1"
+            },
+            {
+              "label": "시행일 후보",
+              "value": "December 15, 2026",
+              "source": "only: proposed 1-for-20 reverse stock split, effective on December 15, 2026, subject to conditions."
+            }
+          ]
+        },
+        {
+          "category": "상장 유지",
+          "evidence": "Illustrative text only: the issuer received a minimum bid price requirement notice.",
+          "evidence_ko": "발행사는 최저 주가 요건 관련 통지를 받았습니다.",
+          "facts": []
+        }
+      ]
+    },
+    {
+      "id": "demo3",
+      "ticker": "DEMO-C",
+      "company": "가상 에너지",
+      "form": "6-K",
+      "date": "2026-12-01T21:00:00Z",
+      "matches": [
+        {
+          "category": "증자·공모",
+          "evidence": "Illustrative text only: the issuer entered into a securities purchase agreement.",
+          "evidence_ko": "발행사는 증권 매입 계약을 체결했습니다.",
+          "facts": []
+        },
+        {
+          "category": "전환·워런트",
+          "evidence": "Illustrative text only: the transaction includes pre-funded warrants.",
+          "evidence_ko": "해당 거래에는 선납형 워런트가 포함됩니다.",
+          "facts": []
+        }
+      ]
+    },
+    {
+      "id": "demo4",
+      "ticker": "DEMO-D",
+      "company": "가상 시스템즈",
+      "form": "S-1",
+      "date": "2026-12-01T15:00:00Z",
+      "matches": [
+        {
+          "category": "보호예수",
+          "evidence": "Illustrative text only: shareholders may be subject to a lock-up period.",
+          "evidence_ko": "주주는 보호예수 기간의 적용을 받을 수 있습니다.",
+          "facts": []
+        },
+        {
+          "category": "신규 상장",
+          "evidence": "Illustrative text only: preliminary prospectus for an initial public offering.",
+          "evidence_ko": "신규 공모(IPO)를 위한 예비 투자설명서입니다.",
+          "facts": []
+        }
+      ]
+    }
+  ]
+}
