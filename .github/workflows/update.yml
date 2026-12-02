@@ -1,9 +1,6 @@
 name: Update SEC filings
 on:
   workflow_dispatch:
-  schedule:
-    - cron: '3,8,18,23,33,38,48,53 * * * *'
-    - cron: '13,28,43,58 * * * *'
 permissions:
   contents: read
 concurrency:
@@ -28,8 +25,26 @@ jobs:
           python scripts/sync.py pull
           cp site/data.json site/previous.json
       - name: Collect and publish without waiting for translation
+        id: pending
         run: |
           python scripts/update.py
+          python - <<'PYTHON'
+          import json, os, time
+          from pathlib import Path
+          p = Path('site/data.json')
+          old = json.loads(Path('site/previous.json').read_text())
+          data = json.loads(p.read_text())
+          now = int(time.time())
+          last = old.get('last_translation_attempt', 0)
+          if not isinstance(last, (int, float)) or not 0 <= last <= now:
+              last = 0
+          backlog = any(not m.get('evidence_ko') for r in data['rows'] for m in r['matches'])
+          due = backlog and now - last >= 900
+          data['last_translation_attempt'] = now if due else last
+          p.write_text(json.dumps(data, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+              print('needed=' + str(due).lower(), file=f)
+          PYTHON
           python scripts/sync.py push
       - name: Optional Telegram alert
         continue-on-error: true
@@ -37,11 +52,6 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python scripts/notify.py
-      - name: Check translation backlog
-        id: pending
-        if: github.event_name == 'workflow_dispatch' || github.event.schedule == '13,28,43,58 * * * *'
-        run: |
-          python -c "import json; d=json.load(open('site/data.json')); print('needed='+str(any(not m.get('evidence_ko') for r in d['rows'] for m in r['matches'])).lower())" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@v4
         if: steps.pending.outputs.needed == 'true'
         with:
