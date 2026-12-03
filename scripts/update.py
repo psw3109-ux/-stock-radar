@@ -6,14 +6,14 @@ from html.parser import HTMLParser
 from extract import extract
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT/'site'/'data.json'
-FORMS = ['8-K','6-K','424B5','424B3','424B2','424B4','S-1','F-1','S-3','F-3','10-Q','10-K','20-F','40-F','SC 13D','SC 13G','13D','13G','S-4','F-4','EFFECT','POS AM','RW','NT 10-K','NT 10-Q','25','DEF 14A']
+FORMS = ['8-K','6-K','424B5','424B3','424B2','424B4','S-1','F-1','S-3','F-3','10-Q','10-K','20-F','40-F','SC 13D','SC 13G','13D','13G','SCHEDULE 13D','SCHEDULE 13G','S-4','F-4','EFFECT','POS AM','RW','NT 10-K','NT 10-Q','25','DEF 14A']
 # Round-robin official company submissions supplements the recent form feeds.
 # Explicit watchlist, not a live market-cap ranking.
 MAJOR = 'AAPL MSFT NVDA AMZN GOOGL GOOG META TSLA AVGO BRK-B JPM WMT LLY V XOM UNH COST ORCL AMD NFLX PLTR MU INTC TSM ASML ARM COIN MSTR'.split()
 WATCH = ['LICN'] + MAJOR
-BASE_FEEDS = ['8-K','6-K','424B5','424B3','S-1','F-1','S-3','F-3','10-Q','10-K','20-F']
+BASE_FEEDS = ['8-K','6-K','424B5','424B3','S-1','F-1','S-3','F-3','10-Q','10-K','20-F','SCHEDULE 13D','SCHEDULE 13G']
 ROTATING_FEEDS = [f for f in FORMS if f not in BASE_FEEDS]
-SCHEMA = 56
+SCHEMA = 57
 RULES = {
  'ATM': r'\bat[- ]the[- ]market (?:offering|sales|equity|program|issuance)|\bequity distribution agreement\b',
  '증자·공모': r'\bregistered direct offering\b|\bpublic offering of (?:our |its )?(?:common |ordinary )?shares\b|\bsecurities purchase agreement\b|\bprivate placement\b|\bunderwriting agreement\b',
@@ -24,6 +24,12 @@ RULES = {
  '전환·워런트': r'\bconvertible (?:promissory )?(?:notes?|debentures?)\b|\bwarrant exercise price\b|\bpre[- ]funded warrants?\b',
 }
 RULES.update({'채무 정산·신주 발행': '\\b(?:debt settlement|settlement of (?:outstanding )?(?:debt|indebtedness)|debt[- ]to[- ]equity|shares? in (?:full |partial )?satisfaction of|shares? (?:issued |issuable )?(?:in exchange for|to settle) (?:the |any |outstanding )?(?:debt|indebtedness|amounts? owed)|(?:issuance|issue|issued) of (?:new |class [ab] |ordinary |common )*shares? (?:to |in order to )?(?:settle|repay|satisfy))\\b', '공급계약·수주': '\\b(?:supply agreement|supply contract|purchase order|offtake agreement|contract award|awarded (?:a |the )?contract|entered into (?:a |an )?(?:long[- ]term )?(?:supply|distribution|manufacturing|procurement) agreement|secured (?:a |an )?(?:new |major )?contract|order backlog)\\b', '비트코인·가상화폐': '\\b(?:bitcoin|ethereum|cryptocurrency|crypto[- ]assets?|digital asset treasury|stablecoins?|tokenization|tokenisation|digital currency)\\b', '양자컴퓨터': '\\b(?:quantum comput(?:ing|ers?|ation)|quantum processors?|qubits?|quantum networking|quantum technology)\\b', '우주·위성': '\\b(?:satellite constellation|satellite communications?|spacecraft|space launch|launch vehicle|orbital launch|space exploration|space station|space technology|NASA)\\b', 'AI·반도체': '\\b(?:artificial intelligence|generative AI|AI infrastructure|AI accelerator|GPU clusters?|semiconductors?|advanced packaging|high bandwidth memory|data cent(?:er|re)s?)\\b', '로봇·자동화': '\\b(?:humanoid robots?|robotics|industrial robots?|autonomous vehicles?|robotic automation|autonomous systems?)\\b', '원전·전력·에너지': '\\b(?:small modular reactors?|nuclear power|nuclear reactors?|uranium|power purchase agreement|grid[- ]scale storage|battery energy storage|fusion energy)\\b', '방산·드론': '\\b(?:defense contract|defence contract|unmanned aerial (?:vehicles?|systems?)|military drones?|counter[- ]drone|Department of Defense)\\b', '바이오·FDA': '\\b(?:FDA approval|FDA clearance|FDA granted|clinical trial results|phase [123I]{1,3} (?:clinical )?trial|breakthrough therapy designation|complete response letter|PDUFA|new drug application)\\b', '인수합병·파트너십': '\\b(?:merger agreement|acquisition agreement|business combination agreement|strategic partnership|joint venture agreement|definitive agreement to acquire|tender offer)\\b', '실적·가이던스': '\\b(?:financial results for|reports? (?:first|second|third|fourth|quarterly|annual) (?:quarter |quarterly )?(?:financial )?(?:results|earnings)|raises? (?:full[- ]year |revenue |earnings )?guidance|lowers? (?:full[- ]year |revenue |earnings )?guidance)\\b', '자사주·배당': '\\b(?:share repurchase program|stock repurchase program|declared (?:a |the )?(?:quarterly |cash |special )?dividend|share buyback)\\b', '지분·경영권': '\\b(?:change of control|change in control|beneficial ownership|activist investor)\\b', '상장폐지·거래정지': '\\b(?:trading suspension|trading halt|delisting determination|delisting notice|suspension of trading)\\b', '파산·구조조정': '\\b(?:chapter 11|chapter 7|filed for bankruptcy|restructuring support agreement|liquidation plan)\\b', '희토류·핵심광물': '\\b(?:rare earth elements?|rare earth minerals?|critical minerals?|lithium extraction|graphite mining)\\b'})
+RULES.update({
+ '지분공시': r'\b(?:schedule\s+13[DG](?:/A)?|beneficial ownership report|percent(?:age)? of class represented by amount|aggregate amount beneficially owned)\b',
+ '특별 배당': r'\b(?:special (?:cash |stock )?dividend|extraordinary (?:cash |stock )?dividend|one[- ]time (?:cash |stock )?dividend|special distribution to (?:shareholders|stockholders))\b',
+})
+OWNERSHIP_FORMS={'SC 13D','SC 13G','13D','13G','SCHEDULE 13D','SCHEDULE 13G'}
+def ownership(form): return form.removesuffix('/A') in OWNERSHIP_FORMS
 NS = {'a':'http://www.w3.org/2005/Atom'}
 class Text(HTMLParser):
  def __init__(self): super().__init__(convert_charrefs=True); self.parts=[]; self.skip=0
@@ -68,7 +74,7 @@ def get(url, maxbytes=8_000_000):
    raise SECBlocked(f'HTTP {e.code}; SEC access restricted; Retry-After={retry}; {url}') from None
   raise RuntimeError(f'HTTP {e.code}: {url}') from None
 def feed(form):
- url='https://www.sec.gov/cgi-bin/browse-edgar?'+urllib.parse.urlencode({'action':'getcurrent','type':form,'owner':'exclude','count':100,'output':'atom'})
+ url='https://www.sec.gov/cgi-bin/browse-edgar?'+urllib.parse.urlencode({'action':'getcurrent','type':form,'owner':'include' if ownership(form) else 'exclude','count':100,'output':'atom'})
  root=ET.fromstring(get(url)); out=[]
  for e in root.findall('a:entry',NS):
   title=e.findtext('a:title','',NS); link=e.find('a:link',NS)
@@ -80,7 +86,11 @@ def feed(form):
   company=re.sub(r'\s*\(\d+\).*$', '', title.split(' - ',1)[-1]).strip()
   try: date=datetime.fromisoformat(e.findtext('a:updated','',NS).replace('Z','+00:00')).astimezone(timezone.utc).isoformat()
   except (ValueError,TypeError): continue
-  out.append(dict(id=hyph,cik=cik,company=company,form=actual,date=date,url=href,raw=f'https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/{hyph}.txt'))
+  row=dict(id=hyph,cik=cik,company=company,form=actual,date=date,url=href,raw=f'https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/{hyph}.txt')
+  if ownership(actual):
+   subject=re.search(r'\((\d{1,10})\)\s*\(Subject\)',title,re.I)
+   if subject: row['issuer_cik']=str(int(subject.group(1)))
+  out.append(row)
  return out
 def document_text(raw):
  parts=[]
@@ -126,10 +136,26 @@ def selected_docs(index_html,index_url,form):
   result[target]=(0 if primary else (1 if typ.startswith('EX-99') else 2),typ,target,int(size) if size.isdigit() else None)
  return sorted(result.values(),key=lambda d:(d[0],d[3] or 0))
 
+def ownership_issuer(raw):
+ # SEC complete submission header explicitly identifies the subject company.
+ head=raw[:250000].split('<DOCUMENT>',1)[0]
+ subject=re.search(r'(?im)^\s*SUBJECT COMPANY:\s*$(.*?)(?=^\s*(?:FILED BY|REPORTING-OWNER|FILER|OWNER DATA):|\Z)',head,re.S|re.M|re.I)
+ if subject:
+  cik=re.search(r'CENTRAL INDEX KEY:\s*(\d{1,10})',subject.group(1),re.I)
+  if cik:return str(int(cik.group(1)))
+ # XML schema variations: use only an explicit issuer identifier, not reporting owner.
+ match=re.search(r'<(?:[\w.-]+:)?issuerCik>\s*(\d{1,10})\s*</(?:[\w.-]+:)?issuerCik>',raw,re.I)
+ return str(int(match.group(1))) if match else ''
+
+def apply_issuer(r,raw):
+ if ownership(r['form']):
+  cik=ownership_issuer(raw)
+  if cik:r['issuer_cik']=cik
+
 def fetch_filing(r,deadline):
  # The complete submission is efficient for ordinary small filings.
  try:
-  text=document_text(get(r['raw']))
+  raw=get(r['raw']); apply_issuer(r,raw); text=document_text(raw)
   if not text: raise ValueError('No parseable filing text')
   return text,[]
  except FilingTooLarge:
@@ -141,12 +167,12 @@ def fetch_filing(r,deadline):
   if i>=12 or time.monotonic()>deadline or budget<1:
    issues.append('Additional documents deferred by run budget'); break
   limit=min(24_000_000,budget)
-  if not urllib.parse.urlparse(url).path.lower().endswith(('.htm','.html','.txt')):
+  if not urllib.parse.urlparse(url).path.lower().endswith(('.htm','.html','.txt','.xml')):
    issues.append(f'{typ}: unsupported attachment format'); continue
   if size is not None and size>limit:
    issues.append(f'{typ}: individual document exceeds {limit} byte budget'); continue
   try:
-   raw=get(url,limit); budget-=len(raw.encode('utf-8'))
+   raw=get(url,limit); budget-=len(raw.encode('utf-8')); apply_issuer(r,raw) if priority==0 else None
    text=plain(raw)
    if not text: raise ValueError('Empty document text')
    texts.append(text)
@@ -184,14 +210,24 @@ def main():
  if old.get('collection_schema')!=SCHEMA: seen={}
  else: seen={k:v for k,v in seen.items() if isinstance(v,str) and v>=cutoff}
  retry={k:v for k,v in old.get('retry_after',{}).items() if isinstance(v,(int,float)) and now.timestamp()<v<=now.timestamp()+86400} if old.get('collection_schema')==SCHEMA else {}
- ticker_map={}; errors=[]; major_ciks=set(); watch_ciks=[]
+ ticker_map={}; exchange_map={}; name_map={}; errors=[]; major_ciks=set(); watch_ciks=[]
+ def add_company(cik,t,name='',exchange=''):
+  cik=str(int(cik)); t=t.upper(); ticker_map.setdefault(cik,t); name_map.setdefault(cik,str(name))
+  mapped={'Nasdaq':'NASDAQ','NYSE':'NYSE','NYSE American':'AMEX','NYSE Arca':'AMEX','OTC':'OTC','Cboe':'CBOE'}.get(exchange,'')
+  if mapped: exchange_map.setdefault(cik,mapped)
+  if t in MAJOR: major_ciks.add(cik)
+  if t in WATCH: watch_ciks.append((WATCH.index(t),cik))
  try:
-  for c in json.loads(get('https://www.sec.gov/files/company_tickers.json')).values():
-   cik=str(c['cik_str']); t=c['ticker'].upper(); ticker_map.setdefault(cik,t)
-   if t in MAJOR: major_ciks.add(cik)
-   if t in WATCH: watch_ciks.append((WATCH.index(t),cik))
+  data=json.loads(get('https://www.sec.gov/files/company_tickers_exchange.json'))
+  for row in data['data']:
+   c=dict(zip(data['fields'],row)); add_company(c['cik'],c['ticker'],c.get('name',''),c.get('exchange',''))
  except SECBlocked as e: report_error('Ticker map',e,errors); raise SystemExit('SEC access restricted; preserve existing dataset.')
- except Exception as e: report_error('Ticker map',e,errors)
+ except Exception as e:
+  report_error('Exchange ticker map',e,errors)
+  try:
+   for c in json.loads(get('https://www.sec.gov/files/company_tickers.json')).values(): add_company(c['cik_str'],c['ticker'],c.get('title',''))
+  except SECBlocked as e: report_error('Ticker map',e,errors); raise SystemExit('SEC access restricted; preserve existing dataset.')
+  except Exception as e: report_error('Ticker map',e,errors)
  if not ticker_map: raise SystemExit('SEC ticker map unavailable; preserve existing dataset.')
  entries={r['id']:r for r in old.get('filing_queue',[]) if r.get('date','')>=qcut and r.get('id') not in seen}
  successful=0; blocked=False
@@ -199,7 +235,8 @@ def main():
  for form in BASE_FEEDS+rotation:
   try:
    for r in feed(form):
-    if r['cik'] in ticker_map: entries[r['id']]=r
+    if r['cik'] in ticker_map or ownership(r['form']):
+     if r['id'] not in entries or r.get('issuer_cik') or not entries[r['id']].get('issuer_cik'): entries[r['id']]=r
    successful+=1
   except SECBlocked as e: report_error(form,e,errors); blocked=True; break
   except Exception as e: report_error(form,e,errors)
@@ -211,26 +248,33 @@ def main():
  if not blocked:
   for cik in chosen:
    try:
-    for r in submission_rows(cik,json.loads(get(f'https://data.sec.gov/submissions/CIK{int(cik):010d}.json')),now): entries[r['id']]=r
+    for r in submission_rows(cik,json.loads(get(f'https://data.sec.gov/submissions/CIK{int(cik):010d}.json')),now):
+     if r['id'] not in entries or not ownership(r['form']): entries[r['id']]=r
     successful+=1
    except SECBlocked as e: report_error('Submissions '+cik,e,errors); blocked=True; break
    except Exception as e: report_error('Submissions '+cik,e,errors)
  if not successful: raise SystemExit('All SEC feeds failed; preserve existing dataset.')
  def metadata(r):
-  row={k:v for k,v in r.items() if k!='raw'}; row.update(ticker=ticker_map[r['cik']],major=r['cik'] in major_ciks); return row
+  row={k:v for k,v in r.items() if k!='raw'}; issuer=r.get('issuer_cik','') if ownership(r['form']) else r['cik']; row.update(ticker=ticker_map.get(issuer,''),exchange=exchange_map.get(issuer,''),major=issuer in major_ciks);
+  if ownership(r['form']) and issuer in name_map: row['company']=name_map[issuer]
+  return row
  # Publish metadata even when the primary document is huge, delayed, or no keyword matches.
- entries={k:r for k,r in entries.items() if r['cik'] in ticker_map and r['date']>=qcut}
+ entries={k:r for k,r in entries.items() if (r['cik'] in ticker_map or ownership(r['form'])) and r['date']>=qcut}
  for r in entries.values():
   row=rows.get(r['id'])
   if row is None: rows[r['id']]={**metadata(r),'matches':[],'body_status':'archived' if r['id'] in seen else 'pending'}
   else:
+   if ownership(r['form']) and not r.get('issuer_cik') and row.get('issuer_cik'): r['issuer_cik']=row['issuer_cik']
    row.update(metadata(r)); row.setdefault('body_status','matched' if row.get('matches') else 'pending')
- for row in rows.values(): row['major']=str(row.get('cik')) in major_ciks
+ for row in rows.values():
+  issuer=str(row.get('issuer_cik','') if ownership(row.get('form','')) else row.get('cik')); row['major']=issuer in major_ciks
+  if ownership(row.get('form','')): row['ticker']=ticker_map.get(issuer,'')
+  if issuer in exchange_map: row['exchange']=exchange_map[issuer]
  pending=sorted((r for r in entries.values() if r['id'] not in seen),key=lambda r:r['date'],reverse=True)
  ready=[r for r in pending if r['id'] not in retry]
  # Alternate latest and oldest; a sustained stream of new filings cannot indefinitely
  # starve older queued items. LICN and large-cap are given a bounded priority slot.
- priority=sorted((r for r in ready if ticker_map[r['cik']]=='LICN' or r['cik'] in major_ciks),key=lambda r:ticker_map[r['cik']]!='LICN')
+ priority=sorted((r for r in ready if ticker_map.get(r['cik'])=='LICN' or r['cik'] in major_ciks),key=lambda r:ticker_map.get(r['cik'])!='LICN')
  candidates=[]; used=set()
  for i in range(max(len(ready),len(priority))):
   for r in ([priority[i]] if i<len(priority) and i<3 else [])+([ready[i],ready[-1-i]] if i<len(ready) else []):
@@ -252,7 +296,9 @@ def main():
     seen[r['id']]=stamp; processed+=1; retry.pop(r['id'],None)
    # Major company without keywords: translate a short actual primary/exhibit excerpt,
    # explicitly labelled as excerpt, not a generated summary. Other no-match filings remain searchable metadata.
-   if not matches and r['cik'] in major_ciks and text.strip():
+   if ownership(r['form']) and not any(m['category']=='지분공시' for m in matches) and text.strip():
+    matches.insert(0,{'category':'지분공시','evidence':text[:720].strip(),'facts':[]})
+   if not matches and r['cik'] in major_ciks and text.strip() and not ownership(r['form']):
     matches=[{'category':'대형주 일반 공시','evidence':text[:720].strip(),'facts':[]}]
    prior={(m['category'],m['evidence']):m for m in prev.get('matches',[])}
    for m in matches:
