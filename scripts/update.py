@@ -6,7 +6,14 @@ from html.parser import HTMLParser
 from extract import extract
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT/'site'/'data.json'
-FORMS = ['8-K','6-K','424B5','424B3','S-1','F-1','S-3','F-3']
+FORMS = ['8-K','6-K','424B5','424B3','424B2','424B4','S-1','F-1','S-3','F-3','10-Q','10-K','20-F','40-F','SC 13D','SC 13G','13D','13G','S-4','F-4','EFFECT','POS AM','RW','NT 10-K','NT 10-Q','25','DEF 14A']
+# Round-robin official company submissions supplements the recent form feeds.
+# Explicit watchlist, not a live market-cap ranking.
+MAJOR = 'AAPL MSFT NVDA AMZN GOOGL GOOG META TSLA AVGO BRK-B JPM WMT LLY V XOM UNH COST ORCL AMD NFLX PLTR MU INTC TSM ASML ARM COIN MSTR'.split()
+WATCH = ['LICN'] + MAJOR
+BASE_FEEDS = ['8-K','6-K','424B5','424B3','S-1','F-1','S-3','F-3','10-Q','10-K','20-F']
+ROTATING_FEEDS = [f for f in FORMS if f not in BASE_FEEDS]
+SCHEMA = 56
 RULES = {
  'ATM': r'\bat[- ]the[- ]market (?:offering|sales|equity|program|issuance)|\bequity distribution agreement\b',
  '증자·공모': r'\bregistered direct offering\b|\bpublic offering of (?:our |its )?(?:common |ordinary )?shares\b|\bsecurities purchase agreement\b|\bprivate placement\b|\bunderwriting agreement\b',
@@ -16,6 +23,7 @@ RULES = {
  '신규 상장': r'\binitial public offering\b',
  '전환·워런트': r'\bconvertible (?:promissory )?(?:notes?|debentures?)\b|\bwarrant exercise price\b|\bpre[- ]funded warrants?\b',
 }
+RULES.update({'채무 정산·신주 발행': '\\b(?:debt settlement|settlement of (?:outstanding )?(?:debt|indebtedness)|debt[- ]to[- ]equity|shares? in (?:full |partial )?satisfaction of|shares? (?:issued |issuable )?(?:in exchange for|to settle) (?:the |any |outstanding )?(?:debt|indebtedness|amounts? owed)|(?:issuance|issue|issued) of (?:new |class [ab] |ordinary |common )*shares? (?:to |in order to )?(?:settle|repay|satisfy))\\b', '공급계약·수주': '\\b(?:supply agreement|supply contract|purchase order|offtake agreement|contract award|awarded (?:a |the )?contract|entered into (?:a |an )?(?:long[- ]term )?(?:supply|distribution|manufacturing|procurement) agreement|secured (?:a |an )?(?:new |major )?contract|order backlog)\\b', '비트코인·가상화폐': '\\b(?:bitcoin|ethereum|cryptocurrency|crypto[- ]assets?|digital asset treasury|stablecoins?|tokenization|tokenisation|digital currency)\\b', '양자컴퓨터': '\\b(?:quantum comput(?:ing|ers?|ation)|quantum processors?|qubits?|quantum networking|quantum technology)\\b', '우주·위성': '\\b(?:satellite constellation|satellite communications?|spacecraft|space launch|launch vehicle|orbital launch|space exploration|space station|space technology|NASA)\\b', 'AI·반도체': '\\b(?:artificial intelligence|generative AI|AI infrastructure|AI accelerator|GPU clusters?|semiconductors?|advanced packaging|high bandwidth memory|data cent(?:er|re)s?)\\b', '로봇·자동화': '\\b(?:humanoid robots?|robotics|industrial robots?|autonomous vehicles?|robotic automation|autonomous systems?)\\b', '원전·전력·에너지': '\\b(?:small modular reactors?|nuclear power|nuclear reactors?|uranium|power purchase agreement|grid[- ]scale storage|battery energy storage|fusion energy)\\b', '방산·드론': '\\b(?:defense contract|defence contract|unmanned aerial (?:vehicles?|systems?)|military drones?|counter[- ]drone|Department of Defense)\\b', '바이오·FDA': '\\b(?:FDA approval|FDA clearance|FDA granted|clinical trial results|phase [123I]{1,3} (?:clinical )?trial|breakthrough therapy designation|complete response letter|PDUFA|new drug application)\\b', '인수합병·파트너십': '\\b(?:merger agreement|acquisition agreement|business combination agreement|strategic partnership|joint venture agreement|definitive agreement to acquire|tender offer)\\b', '실적·가이던스': '\\b(?:financial results for|reports? (?:first|second|third|fourth|quarterly|annual) (?:quarter |quarterly )?(?:financial )?(?:results|earnings)|raises? (?:full[- ]year |revenue |earnings )?guidance|lowers? (?:full[- ]year |revenue |earnings )?guidance)\\b', '자사주·배당': '\\b(?:share repurchase program|stock repurchase program|declared (?:a |the )?(?:quarterly |cash |special )?dividend|share buyback)\\b', '지분·경영권': '\\b(?:change of control|change in control|beneficial ownership|activist investor)\\b', '상장폐지·거래정지': '\\b(?:trading suspension|trading halt|delisting determination|delisting notice|suspension of trading)\\b', '파산·구조조정': '\\b(?:chapter 11|chapter 7|filed for bankruptcy|restructuring support agreement|liquidation plan)\\b', '희토류·핵심광물': '\\b(?:rare earth elements?|rare earth minerals?|critical minerals?|lithium extraction|graphite mining)\\b'})
 NS = {'a':'http://www.w3.org/2005/Atom'}
 class Text(HTMLParser):
  def __init__(self): super().__init__(convert_charrefs=True); self.parts=[]; self.skip=0
@@ -68,9 +76,11 @@ def feed(form):
   href=link.get('href',''); m=re.search(r'/data/(\d+)/(\d{18})/(\d{10}-\d{2}-\d{6})-index\.html?',href,re.I)
   if not m: continue
   cik,acc,hyph=m.groups(); actual=title.split(' - ',1)[0].strip()
-  if actual not in FORMS and actual not in [x+'/A' for x in FORMS]: continue
+  if actual.removesuffix('/A') not in FORMS: continue
   company=re.sub(r'\s*\(\d+\).*$', '', title.split(' - ',1)[-1]).strip()
-  out.append(dict(id=hyph,cik=cik,company=company,form=actual,date=e.findtext('a:updated','',NS),url=href,raw=f'https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/{hyph}.txt'))
+  try: date=datetime.fromisoformat(e.findtext('a:updated','',NS).replace('Z','+00:00')).astimezone(timezone.utc).isoformat()
+  except (ValueError,TypeError): continue
+  out.append(dict(id=hyph,cik=cik,company=company,form=actual,date=date,url=href,raw=f'https://www.sec.gov/Archives/edgar/data/{cik}/{acc}/{hyph}.txt'))
  return out
 def document_text(raw):
  parts=[]
@@ -147,70 +157,125 @@ def fetch_filing(r,deadline):
  print(f'{r["id"]}: {len(texts)} selected documents collected; {len(issues)} incomplete',flush=True)
  return ' '.join(texts),issues
 
+def submission_rows(cik, data, now):
+ out=[]; a=data.get('filings',{}).get('recent',{})
+ for i, id in enumerate(a.get('accessionNumber',[])):
+  try:
+   form=a['form'][i]; date=a['acceptanceDateTime'][i]
+   if form.removesuffix('/A') not in FORMS or not re.fullmatch(r'\d{10}-\d{2}-\d{6}',id): continue
+   dt=datetime.fromisoformat(date.replace('Z','+00:00'))
+   if dt.tzinfo is None: continue
+   dt=dt.astimezone(timezone.utc)
+   if dt<now-timedelta(days=7): continue
+   base=f'https://www.sec.gov/Archives/edgar/data/{cik}/{id.replace("-", "")}/{id}'
+   out.append(dict(id=id,cik=cik,company=str(data.get('name',''))[:250],form=form,date=dt.isoformat(),url=base+'-index.htm',raw=base+'.txt'))
+  except (KeyError,IndexError,ValueError,TypeError): continue
+ return out
+
 def main():
  if '@' not in os.environ.get('SEC_USER_AGENT',''): raise SystemExit('Set SEC_USER_AGENT to project name and real contact email.')
  old=json.loads(DATA.read_text()) if DATA.exists() else {}
- seen=old.get('seen',{}) if not old.get('demo') else {}; rows={r['id']:r for r in old.get('rows',[]) if not old.get('demo')}
- ticker_map={}; errors=[]
+ if old.get('demo'): old={}
+ if old.get('sec_pause_until',0)>time.time():
+  print('SEC access pause active; preserving dataset.',flush=True); return
+ now=datetime.now(timezone.utc); stamp=now.isoformat(); cutoff=(now-timedelta(days=30)).isoformat(); qcut=(now-timedelta(days=7)).isoformat()
+ rows={r['id']:r for r in old.get('rows',[]) if r.get('date','')>=cutoff}; seen=old.get('seen',{})
+ # One-time rescan of recent filings skipped by old keyword-only classification.
+ if old.get('collection_schema')!=SCHEMA: seen={}
+ else: seen={k:v for k,v in seen.items() if isinstance(v,str) and v>=cutoff}
+ retry={k:v for k,v in old.get('retry_after',{}).items() if isinstance(v,(int,float)) and now.timestamp()<v<=now.timestamp()+86400} if old.get('collection_schema')==SCHEMA else {}
+ ticker_map={}; errors=[]; major_ciks=set(); watch_ciks=[]
  try:
-  for c in json.loads(get('https://www.sec.gov/files/company_tickers.json')).values(): ticker_map[str(c['cik_str'])]=c['ticker']
- except SECBlocked as e:
-  report_error('Ticker map',e,errors)
-  raise SystemExit('SEC access restricted; stop requests and preserve existing dataset.')
+  for c in json.loads(get('https://www.sec.gov/files/company_tickers.json')).values():
+   cik=str(c['cik_str']); t=c['ticker'].upper(); ticker_map.setdefault(cik,t)
+   if t in MAJOR: major_ciks.add(cik)
+   if t in WATCH: watch_ciks.append((WATCH.index(t),cik))
+ except SECBlocked as e: report_error('Ticker map',e,errors); raise SystemExit('SEC access restricted; preserve existing dataset.')
  except Exception as e: report_error('Ticker map',e,errors)
  if not ticker_map: raise SystemExit('SEC ticker map unavailable; preserve existing dataset.')
- entries={}; successful=0
- for form in FORMS:
+ entries={r['id']:r for r in old.get('filing_queue',[]) if r.get('date','')>=qcut and r.get('id') not in seen}
+ successful=0; blocked=False
+ cursor=int(old.get('feed_cursor',0))%max(1,len(ROTATING_FEEDS)); rotation=[ROTATING_FEEDS[(cursor+i)%len(ROTATING_FEEDS)] for i in range(min(4,len(ROTATING_FEEDS)))]
+ for form in BASE_FEEDS+rotation:
   try:
-   for r in feed(form): entries[r['id']]=r
+   for r in feed(form):
+    if r['cik'] in ticker_map: entries[r['id']]=r
    successful+=1
-  except SECBlocked as e:
-   report_error(form,e,errors)
-   raise SystemExit('SEC access restricted; stop requests and preserve existing dataset.')
+  except SECBlocked as e: report_error(form,e,errors); blocked=True; break
   except Exception as e: report_error(form,e,errors)
+ # The company API is independent of keyword classification. LICN is checked explicitly;
+ # other watchlist CIKs are checked in small rotating groups, not all every run.
+ ciks=list(dict.fromkeys(c for _,c in sorted(watch_ciks))); lc=[c for _,c in watch_ciks if ticker_map.get(c)=='LICN']
+ rest=[c for c in ciks if c not in lc]; wc=int(old.get('watch_cursor',0))%max(1,len(rest))
+ chosen=lc[:1]+[rest[(wc+i)%len(rest)] for i in range(min(3,len(rest)))] if rest else lc[:1]
+ if not blocked:
+  for cik in chosen:
+   try:
+    for r in submission_rows(cik,json.loads(get(f'https://data.sec.gov/submissions/CIK{int(cik):010d}.json')),now): entries[r['id']]=r
+    successful+=1
+   except SECBlocked as e: report_error('Submissions '+cik,e,errors); blocked=True; break
+   except Exception as e: report_error('Submissions '+cik,e,errors)
  if not successful: raise SystemExit('All SEC feeds failed; preserve existing dataset.')
- now=datetime.now(timezone.utc); stamp=now.isoformat(); cutoff=(now-timedelta(days=30)).isoformat()
- retry={k:v for k,v in old.get('retry_after',{}).items() if isinstance(v,(int,float)) and now.timestamp()<v<=now.timestamp()+86400} if not old.get('demo') and isinstance(old.get('retry_after'),dict) else {}
- pending=sorted((r for r in entries.values() if r['id'] not in seen and r['cik'] in ticker_map),key=lambda x:x['date'],reverse=True)
- candidates=[r for r in pending if r['id'] not in retry][:30]
- print(f'{len(entries)} feed entries, {len(pending)} pending, {len(candidates)} candidates',flush=True)
- processed=0
- deadline=time.monotonic()+100
- for r in candidates:
-  if time.monotonic()>deadline: break
+ def metadata(r):
+  row={k:v for k,v in r.items() if k!='raw'}; row.update(ticker=ticker_map[r['cik']],major=r['cik'] in major_ciks); return row
+ # Publish metadata even when the primary document is huge, delayed, or no keyword matches.
+ entries={k:r for k,r in entries.items() if r['cik'] in ticker_map and r['date']>=qcut}
+ for r in entries.values():
+  row=rows.get(r['id'])
+  if row is None: rows[r['id']]={**metadata(r),'matches':[],'body_status':'archived' if r['id'] in seen else 'pending'}
+  else:
+   row.update(metadata(r)); row.setdefault('body_status','matched' if row.get('matches') else 'pending')
+ for row in rows.values(): row['major']=str(row.get('cik')) in major_ciks
+ pending=sorted((r for r in entries.values() if r['id'] not in seen),key=lambda r:r['date'],reverse=True)
+ ready=[r for r in pending if r['id'] not in retry]
+ # Alternate latest and oldest; a sustained stream of new filings cannot indefinitely
+ # starve older queued items. LICN and large-cap are given a bounded priority slot.
+ priority=sorted((r for r in ready if ticker_map[r['cik']]=='LICN' or r['cik'] in major_ciks),key=lambda r:ticker_map[r['cik']]!='LICN')
+ candidates=[]; used=set()
+ for i in range(max(len(ready),len(priority))):
+  for r in ([priority[i]] if i<len(priority) and i<3 else [])+([ready[i],ready[-1-i]] if i<len(ready) else []):
+   if r['id'] not in used: candidates.append(r); used.add(r['id'])
+  if len(candidates)>=30: break
+ print(f'{len(entries)} entries, {len(pending)} pending, {len(candidates)} candidates',flush=True)
+ processed=0; deadline=time.monotonic()+100
+ for r in candidates[:30]:
+  if blocked or time.monotonic()>deadline: break
+  prev=rows[r['id']]
   try:
-   text,issues=fetch_filing(r,deadline)
-   matches=classify(text)
-   prev=rows.get(r['id'],{})
+   text,issues=fetch_filing(r,deadline); matches=classify(text)
    if issues:
-    report_error(r['id'],ValueError('Partial filing: '+'; '.join(issues[:4])),errors)
-    retry[r['id']]=now.timestamp()+3600
-   else:
-    seen[r['id']]=stamp; processed+=1; retry.pop(r['id'],None)
-   # Preserve previously collected evidence and its translation on partial retries.
-   if issues:
+    report_error(r['id'],ValueError('Partial filing: '+'; '.join(issues[:4])),errors); retry[r['id']]=now.timestamp()+3600
     by_cat={m['category']:m for m in prev.get('matches',[])}
     for m in matches: by_cat.setdefault(m['category'],m)
     matches=list(by_cat.values())
+   else:
+    seen[r['id']]=stamp; processed+=1; retry.pop(r['id'],None)
+   # Major company without keywords: translate a short actual primary/exhibit excerpt,
+   # explicitly labelled as excerpt, not a generated summary. Other no-match filings remain searchable metadata.
+   if not matches and r['cik'] in major_ciks and text.strip():
+    matches=[{'category':'대형주 일반 공시','evidence':text[:720].strip(),'facts':[]}]
+   prior={(m['category'],m['evidence']):m for m in prev.get('matches',[])}
    for m in matches:
-    for old_m in prev.get('matches',[]):
-     if m['category']==old_m['category'] and m['evidence']==old_m['evidence'] and old_m.get('evidence_ko'):
-      m['evidence_ko']=old_m['evidence_ko']; break
-   if matches:
-    row={k:v for k,v in r.items() if k!='raw'}
-    row.update(ticker=ticker_map[r['cik']],matches=matches,partial_document=bool(issues)); rows[r['id']]=row
-  except SECBlocked as e:
-   report_error(r['id'],e,errors)
-   print('Stopping additional SEC requests for this run.',flush=True)
-   break
-  except Exception as e:
-   report_error(r['id'],e,errors)
-   retry[r['id']]=now.timestamp()+1800
- # Publish retry state, even if no document fully succeeded. Keep the previous
- # successful collection time on a wholly unsuccessful attempt.
- if candidates and not processed: print('No complete filing collected; preserving previous collection time and saving retry state.',flush=True)
+    old_m=prior.get((m['category'],m['evidence']),{})
+    for k in ('evidence_ko','translation_model','ai_attempt_at'):
+     if k in old_m: m[k]=old_m[k]
+   rows[r['id']]={**metadata(r),'matches':matches,'partial_document':bool(issues),'body_status':'partial' if issues else 'matched' if matches else 'no_match'}
+  except SECBlocked as e: report_error(r['id'],e,errors); blocked=True; break
+  except Exception as e: report_error(r['id'],e,errors); retry[r['id']]=now.timestamp()+1800; prev['body_status']='retry' if not prev.get('matches') else 'partial'
  updated=(old.get('updated') or stamp) if (pending or errors) and not processed else stamp
- payload={'demo':False,'updated':updated,'last_collection_attempt':stamp,'retry_after':retry,'partial':bool(errors or len(pending)>processed),'errors':len(errors),'processed':processed,'pending':max(0,len(pending)-processed),'rows':sorted((r for r in rows.values() if r['date']>=cutoff),key=lambda r:r['date'],reverse=True)[:500],'seen':{k:v for k,v in seen.items() if v>=cutoff}}
- DATA.write_text(json.dumps(payload,ensure_ascii=False,separators=(',',':')),encoding='utf-8'); print(f'{processed} processed, {len(payload["rows"])} matches, {len(errors)} errors'); print('\n'.join(errors[:10]))
+ queue=[r for r in pending if r['id'] not in seen][:1500]
+ # Keep analysis + large-cap + recent metadata; reserve space for all three under the existing Worker 500-row cap.
+ ordered=sorted(rows.values(),key=lambda r:r['date'],reverse=True)
+ chosen_rows={r['id']:r for r in ordered[:220]}
+ for group,limit in (([r for r in ordered if r.get('major')],100),([r for r in ordered if r.get('matches')],180),(ordered,500)):
+  added=0
+  for r in group:
+   if len(chosen_rows)>=500 or added>=limit: break
+   if r['id'] not in chosen_rows: chosen_rows[r['id']]=r; added+=1
+ payload={'demo':False,'updated':updated,'last_collection_attempt':stamp,'last_translation_attempt':old.get('last_translation_attempt',0),'retry_after':{k:v for k,v in retry.items() if k in {r['id'] for r in queue}},'partial':bool(errors or queue),'errors':len(errors),'processed':processed,'pending':len(queue),'rows':sorted(chosen_rows.values(),key=lambda r:r['date'],reverse=True),'seen':seen,'filing_queue':queue,'collection_schema':SCHEMA,'sec_pause_until':now.timestamp()+1800 if blocked else 0,'feed_cursor':(cursor+4)%max(1,len(ROTATING_FEEDS)),'watch_cursor':(wc+3)%max(1,len(rest)),'queue_dropped':max(0,len(pending)-processed-len(queue))}
+ # Leave headroom for Korean translations before existing 4 MB upload limit.
+ def encoded(): return json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode('utf-8')
+ while len(encoded())>2_800_000 and len(payload['rows'])>1: payload['rows'].pop()
+ if len(encoded())>2_800_000: raise SystemExit('Dataset exceeds safe budget; preserving previous server state.')
+ DATA.write_bytes(encoded()); print(f'{processed} processed, {len(payload["rows"])} rows, {len(queue)} queued, {len(errors)} errors',flush=True); print('\n'.join(errors[:10]))
 if __name__=='__main__': main()
-
