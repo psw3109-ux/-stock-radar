@@ -198,6 +198,11 @@ def submission_rows(cik, data, now):
   except (KeyError,IndexError,ValueError,TypeError): continue
  return out
 
+def sic_info(data):
+ code=str(data.get('sic','') or '').strip()
+ if not re.fullmatch(r'\d{3,4}',code) or not int(code): return {}
+ return {'sic':code.zfill(4),'sic_description':str(data.get('sicDescription','') or '')[:180]}
+
 def main():
  if '@' not in os.environ.get('SEC_USER_AGENT',''): raise SystemExit('Set SEC_USER_AGENT to project name and real contact email.')
  old=json.loads(DATA.read_text()) if DATA.exists() else {}
@@ -211,6 +216,11 @@ def main():
  else: seen={k:v for k,v in seen.items() if isinstance(v,str) and v>=cutoff}
  retry={k:v for k,v in old.get('retry_after',{}).items() if isinstance(v,(int,float)) and now.timestamp()<v<=now.timestamp()+86400} if old.get('collection_schema')==SCHEMA else {}
  ticker_map={}; exchange_map={}; name_map={}; errors=[]; major_ciks=set(); watch_ciks=[]
+ sic_cache={}
+ def issuer_of(r): return str(r.get('issuer_cik','') if ownership(r.get('form','')) else r.get('cik',''))
+ for r in rows.values():
+  info=sic_info({'sic':r.get('sic'),'sicDescription':r.get('sic_description')})
+  if info and issuer_of(r): sic_cache[issuer_of(r)]=info
  def add_company(cik,t,name='',exchange=''):
   cik=str(int(cik)); t=t.upper(); ticker_map.setdefault(cik,t); name_map.setdefault(cik,str(name))
   mapped={'Nasdaq':'NASDAQ','NYSE':'NYSE','NYSE American':'AMEX','NYSE Arca':'AMEX','OTC':'OTC','Cboe':'CBOE'}.get(exchange,'')
@@ -248,7 +258,10 @@ def main():
  if not blocked:
   for cik in chosen:
    try:
-    for r in submission_rows(cik,json.loads(get(f'https://data.sec.gov/submissions/CIK{int(cik):010d}.json')),now):
+    company_data=json.loads(get(f'https://data.sec.gov/submissions/CIK{int(cik):010d}.json'))
+    info=sic_info(company_data)
+    if info: sic_cache[cik]=info
+    for r in submission_rows(cik,company_data,now):
      if r['id'] not in entries or not ownership(r['form']): entries[r['id']]=r
     successful+=1
    except SECBlocked as e: report_error('Submissions '+cik,e,errors); blocked=True; break
@@ -257,6 +270,7 @@ def main():
  def metadata(r):
   row={k:v for k,v in r.items() if k!='raw'}; issuer=r.get('issuer_cik','') if ownership(r['form']) else r['cik']; row.update(ticker=ticker_map.get(issuer,''),exchange=exchange_map.get(issuer,''),major=issuer in major_ciks);
   if ownership(r['form']) and issuer in name_map: row['company']=name_map[issuer]
+  row.update(sic_cache.get(issuer,{}))
   return row
  # Publish metadata even when the primary document is huge, delayed, or no keyword matches.
  entries={k:r for k,r in entries.items() if (r['cik'] in ticker_map or ownership(r['form'])) and r['date']>=qcut}
@@ -308,6 +322,19 @@ def main():
    rows[r['id']]={**metadata(r),'matches':matches,'partial_document':bool(issues),'body_status':'partial' if issues else 'matched' if matches else 'no_match'}
   except SECBlocked as e: report_error(r['id'],e,errors); blocked=True; break
   except Exception as e: report_error(r['id'],e,errors); retry[r['id']]=now.timestamp()+1800; prev['body_status']='retry' if not prev.get('matches') else 'partial'
+ # Bounded incremental enrichment; reuse existing submissions and retained SIC metadata.
+ # Missing codes remain unknown; no sector guesses from company names or keywords.
+ if not blocked:
+  missing=list(dict.fromkeys(issuer_of(r) for r in sorted(rows.values(),key=lambda r:r['date'],reverse=True) if issuer_of(r) in ticker_map and issuer_of(r) not in sic_cache))
+  sc=int(old.get('sic_cursor',0))%max(1,len(missing))
+  for cik in ([missing[(sc+i)%len(missing)] for i in range(min(5,len(missing)))] if missing else []):
+   try:
+    info=sic_info(json.loads(get(f'https://data.sec.gov/submissions/CIK{int(cik):010d}.json')))
+    if info: sic_cache[cik]=info
+   except SECBlocked as e: report_error('SIC '+cik,e,errors); blocked=True; break
+   except Exception as e: report_error('SIC '+cik,e,errors)
+ else: sc=int(old.get('sic_cursor',0))
+ for r in rows.values(): r.update(sic_cache.get(issuer_of(r),{}))
  updated=(old.get('updated') or stamp) if (pending or errors) and not processed else stamp
  queue=[r for r in pending if r['id'] not in seen][:1500]
  # Keep analysis + large-cap + recent metadata; reserve space for all three under the 1,000-row cap.
@@ -318,7 +345,7 @@ def main():
   for r in group:
    if len(chosen_rows)>=1000 or added>=limit: break
    if r['id'] not in chosen_rows: chosen_rows[r['id']]=r; added+=1
- payload={'demo':False,'updated':updated,'last_collection_attempt':stamp,'last_translation_attempt':old.get('last_translation_attempt',0),'retry_after':{k:v for k,v in retry.items() if k in {r['id'] for r in queue}},'partial':bool(errors or queue),'errors':len(errors),'processed':processed,'pending':len(queue),'rows':sorted(chosen_rows.values(),key=lambda r:r['date'],reverse=True),'seen':seen,'filing_queue':queue,'collection_schema':SCHEMA,'sec_pause_until':now.timestamp()+1800 if blocked else 0,'feed_cursor':(cursor+4)%max(1,len(ROTATING_FEEDS)),'watch_cursor':(wc+3)%max(1,len(rest)),'queue_dropped':max(0,len(pending)-processed-len(queue))}
+ payload={'demo':False,'updated':updated,'last_collection_attempt':stamp,'last_translation_attempt':old.get('last_translation_attempt',0),'retry_after':{k:v for k,v in retry.items() if k in {r['id'] for r in queue}},'partial':bool(errors or queue),'errors':len(errors),'processed':processed,'pending':len(queue),'rows':sorted(chosen_rows.values(),key=lambda r:r['date'],reverse=True),'seen':seen,'filing_queue':queue,'collection_schema':SCHEMA,'sic_cursor':sc+5,'sec_pause_until':now.timestamp()+1800 if blocked else 0,'feed_cursor':(cursor+4)%max(1,len(ROTATING_FEEDS)),'watch_cursor':(wc+3)%max(1,len(rest)),'queue_dropped':max(0,len(pending)-processed-len(queue))}
  # Leave headroom for Korean translations before the Worker 8 MB upload limit.
  def encoded(): return json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode('utf-8')
  if len(encoded())>5_600_000: raise SystemExit('Dataset exceeds 5.6 MB safe collection budget; preserving previous server state. No silent row removal.')
