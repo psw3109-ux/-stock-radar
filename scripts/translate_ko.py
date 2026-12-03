@@ -14,7 +14,9 @@ PROMPT = '''You are a careful English-to-Korean translator of US SEC filings. Tr
 
 def save(data):
     tmp = DATA.with_suffix('.tmp')
-    tmp.write_text(json.dumps(data, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+    raw = json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+    if len(raw) > 7_900_000: raise SystemExit('Translation output exceeds upload budget; preserving last saved state.')
+    tmp.write_bytes(raw)
     tmp.replace(DATA)
 
 def numbers(s):
@@ -24,6 +26,7 @@ def numbers(s):
 def valid(source, result):
     return (isinstance(result, str) and bool(re.search(r'[가-힣]', result))
             and len(result) <= 3 * len(source) + 150
+            and not re.search(r'(\S)\1{7,}|(.{2,12}?)\2{7,}', result)
             and numbers(source) == numbers(result))
 
 def restore_metadata(data):
@@ -63,8 +66,16 @@ def gemini(model, matches, key, timeout):
     if len(results) != len(matches): raise ValueError('Missing translations')
     return results
 
+def discard_invalid(data):
+    for row in data.get('rows', []):
+        for m in row.get('matches', []):
+            if m.get('evidence_ko') and not valid(m['evidence'], m['evidence_ko']):
+                for k in ('evidence_ko', 'translation_model', 'ai_attempt_at'):
+                    m.pop(k, None)
+
 def translate_ai(data):
     restore_metadata(data)
+    discard_invalid(data)
     key = os.environ.get('GEMINI_API_KEY', '').strip()
     if not key:
         print('Gemini key missing; keeping existing translations.', flush=True); save(data); return
@@ -114,6 +125,7 @@ def translate_ai(data):
     print(f'Gemini requests: {attempted}; accepted excerpts: {accepted}; rejected by numeric/format check: {rejected}', flush=True)
 
 def fallback(data):
+    discard_invalid(data)
     pending = [m for r in data['rows'] for m in r['matches'] if not m.get('evidence_ko')]
     if not pending: return
     import argostranslate.package as pkg
@@ -141,4 +153,3 @@ def main():
     else: translate_ai(data)
 
 if __name__ == '__main__': main()
-
