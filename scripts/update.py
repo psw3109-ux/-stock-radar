@@ -310,18 +310,17 @@ def main():
   except Exception as e: report_error(r['id'],e,errors); retry[r['id']]=now.timestamp()+1800; prev['body_status']='retry' if not prev.get('matches') else 'partial'
  updated=(old.get('updated') or stamp) if (pending or errors) and not processed else stamp
  queue=[r for r in pending if r['id'] not in seen][:1500]
- # Keep analysis + large-cap + recent metadata; reserve space for all three under the existing Worker 500-row cap.
+ # Keep analysis + large-cap + recent metadata; reserve space for all three under the 1,000-row cap.
  ordered=sorted(rows.values(),key=lambda r:r['date'],reverse=True)
- chosen_rows={r['id']:r for r in ordered[:220]}
- for group,limit in (([r for r in ordered if r.get('major')],100),([r for r in ordered if r.get('matches')],180),(ordered,500)):
+ chosen_rows={r['id']:r for r in ordered[:440]}
+ for group,limit in (([r for r in ordered if r.get('major')],200),([r for r in ordered if r.get('matches')],360),(ordered,1000)):
   added=0
   for r in group:
-   if len(chosen_rows)>=500 or added>=limit: break
+   if len(chosen_rows)>=1000 or added>=limit: break
    if r['id'] not in chosen_rows: chosen_rows[r['id']]=r; added+=1
  payload={'demo':False,'updated':updated,'last_collection_attempt':stamp,'last_translation_attempt':old.get('last_translation_attempt',0),'retry_after':{k:v for k,v in retry.items() if k in {r['id'] for r in queue}},'partial':bool(errors or queue),'errors':len(errors),'processed':processed,'pending':len(queue),'rows':sorted(chosen_rows.values(),key=lambda r:r['date'],reverse=True),'seen':seen,'filing_queue':queue,'collection_schema':SCHEMA,'sec_pause_until':now.timestamp()+1800 if blocked else 0,'feed_cursor':(cursor+4)%max(1,len(ROTATING_FEEDS)),'watch_cursor':(wc+3)%max(1,len(rest)),'queue_dropped':max(0,len(pending)-processed-len(queue))}
- # Leave headroom for Korean translations before existing 4 MB upload limit.
+ # Leave headroom for Korean translations before the Worker 8 MB upload limit.
  def encoded(): return json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode('utf-8')
- while len(encoded())>2_800_000 and len(payload['rows'])>1: payload['rows'].pop()
- if len(encoded())>2_800_000: raise SystemExit('Dataset exceeds safe budget; preserving previous server state.')
+ if len(encoded())>5_600_000: raise SystemExit('Dataset exceeds 5.6 MB safe collection budget; preserving previous server state. No silent row removal.')
  DATA.write_bytes(encoded()); print(f'{processed} processed, {len(payload["rows"])} rows, {len(queue)} queued, {len(errors)} errors',flush=True); print('\n'.join(errors[:10]))
 if __name__=='__main__': main()
