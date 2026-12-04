@@ -28,6 +28,21 @@ RULES.update({
  '지분공시': r'\b(?:schedule\s+13[DG](?:/A)?|beneficial ownership report|percent(?:age)? of class represented by amount|aggregate amount beneficially owned)\b',
  '특별 배당': r'\b(?:special (?:cash |stock )?dividend|extraordinary (?:cash |stock )?dividend|one[- ]time (?:cash |stock )?dividend|special distribution to (?:shareholders|stockholders))\b',
 })
+# Separate business events from the legacy combined label. These are keyword
+# candidates, not determinations that a deal is legally binding or completed.
+RULES.pop('인수합병·파트너십', None)
+BUSINESS_RULES = {
+ '파트너십·협력계약': (
+  r'\b(?:entered into|signed|executed|formed|established|announced)\s+(?:(?:a|an|the|new|strategic|commercial|global|exclusive|definitive)\s+){0,6}(?:partnership|collaboration|cooperation|alliance|joint venture)(?:\s+agreement)?\b',
+  r'\b(?:strategic|commercial|technology|research|distribution|development) (?:partnership|alliance|collaboration)\b|\b(?:partnership|collaboration|cooperation|co-development|joint development|joint venture|strategic alliance) agreements?\b|\bpartner(?:ed|ing) with\b'),
+ '인수·합병': (
+  r'\b(?:completed|closed|consummated|finalized)\s+(?:(?:the|its|our|previously announced|proposed)\s+){0,5}(?:acquisition|merger|business combination)\b|\b(?:has |have )?acquired\s+(?:all|substantially all|a controlling interest|a majority stake|100\s*%|the outstanding shares)\b',
+  r'\b(?:entered into|signed|executed)\s+(?:(?:a|an|the|definitive|binding|amended|restated|and)\s+){0,7}(?:merger|acquisition|business combination|asset purchase|share purchase|stock purchase) agreement\b|\bdefinitive agreement to (?:acquire|be acquired|merge)\b',
+  r'\b(?:agreement and plan of merger|merger agreement|acquisition agreement|business combination agreement|asset purchase agreement|acquisition of (?:the business|all|substantially all|a majority stake|a controlling interest)|(?:proposed|pending|potential|planned) (?:acquisition|merger|business combination)|tender offer)\b|\b(?:agreed|agrees|plans|intends) to acquire\b|\bto be acquired by\b'),
+ 'MOU·LOI': (
+  r'\b(?:memorand(?:um|a) of understanding|letters? of intent|non[- ]binding (?:term sheet|agreement|proposal|offer))\b',
+  r'\b(?:signed|entered into|executed)\s+(?:(?:a|an|the|non[- ]binding|binding)\s+){0,4}(?:MOU|LOI)\b'),
+}
 OWNERSHIP_FORMS={'SC 13D','SC 13G','13D','13G','SCHEDULE 13D','SCHEDULE 13G'}
 def ownership(form): return form.removesuffix('/A') in OWNERSHIP_FORMS
 NS = {'a':'http://www.w3.org/2005/Atom'}
@@ -48,6 +63,13 @@ def classify(text):
   if m:
    context=text[max(0,m.start()-240):m.end()+420].strip()
    out.append({'category':label,'evidence':context,'facts':extract(label,context)})
+ # Prefer specific event language over generic references when selecting evidence.
+ for label,patterns in BUSINESS_RULES.items():
+  m=next((m for pattern in patterns if (m:=re.search(pattern,text,re.I))),None)
+  if m:
+   context=text[max(0,m.start()-240):m.end()+420].strip()
+   # Keep original evidence; do not invent transaction amount, counterparty or status.
+   out.append({'category':label,'evidence':context,'facts':[]})
  return out
 class SECBlocked(RuntimeError):
  pass
