@@ -70,12 +70,27 @@ jobs:
         run: |
           python -m pip install --user argostranslate
           python scripts/translate_ko.py --fallback
-      - name: Publish collected state (one KV write maximum per run)
+      - name: Publish collected state (D1 snapshot)
         id: publish
         if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
         run: |
           python -c "import json; d=json.load(open('site/data.json')); assert isinstance(d.get('rows'),list) and d.get('demo') is False" || cp site/collected.json site/data.json
-          python scripts/sync.py push
+          python - <<'PYTHON'
+          import runpy, sys, urllib.error, json
+          sys.argv = ['scripts/sync.py', 'push']
+          try:
+              runpy.run_path('scripts/sync.py', run_name='__main__')
+          except urllib.error.HTTPError as e:
+              try:
+                  data = json.loads(e.read(8192))
+                  for key in ('error', 'reason', 'storage'):
+                      if key in data and isinstance(data[key], str):
+                          print(key + ': ' + data[key][:160])
+              except Exception:
+                  pass
+              print('Publish HTTP status:', e.code)
+              raise SystemExit(1)
+          PYTHON
       - name: Preserve collected state if publishing failed
         if: ${{ always() && steps.collect.outcome == 'success' && steps.publish.outcome != 'success' }}
         uses: actions/upload-artifact@v4
