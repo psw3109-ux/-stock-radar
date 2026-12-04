@@ -92,11 +92,14 @@ def feed(form):
    if subject: row['issuer_cik']=str(int(subject.group(1)))
   out.append(row)
  return out
+def text_exhibit(typ):
+ return bool(re.match(r'^EX-(?:10|99)(?![0-9])', typ.strip().upper()))
+
 def document_text(raw):
  parts=[]
  for doc in re.findall(r'<DOCUMENT>(.*?)</DOCUMENT>',raw,re.S|re.I):
   typ=re.search(r'<TYPE>\s*([^\r\n<]+)',doc,re.I)
-  if not typ or not (typ.group(1).strip().startswith(('EX-99','EX-10')) or typ.group(1).strip().split('/')[0] in FORMS): continue
+  if not typ or not (text_exhibit(typ.group(1)) or typ.group(1).strip().split('/')[0] in FORMS): continue
   text=re.search(r'<TEXT>(.*)',doc,re.I|re.S)
   if text: parts.append(plain(text.group(1)))
  return ' '.join(parts) if parts else ''
@@ -124,7 +127,7 @@ def selected_docs(index_html,index_url,form):
  for cells,links in parser.rows:
   if len(cells)<4: continue
   typ=cells[3].strip().upper(); primary=typ==form.upper() or typ.split('/')[0] in FORMS
-  if not primary and not typ.startswith(('EX-99','EX-10')): continue
+  if not primary and not text_exhibit(typ): continue
   href=next((h for i,h in links if i==2 and h),'')
   if not href: continue
   target=urllib.parse.urljoin(index_url,href); u=urllib.parse.urlparse(target)
