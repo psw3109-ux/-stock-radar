@@ -212,11 +212,11 @@ def main():
  if old.get('demo'): old={}
  if old.get('sec_pause_until',0)>time.time():
   print('SEC access pause active; preserving dataset.',flush=True); return
- now=datetime.now(timezone.utc); stamp=now.isoformat(); cutoff=(now-timedelta(days=30)).isoformat(); qcut=(now-timedelta(days=7)).isoformat()
- rows={r['id']:r for r in old.get('rows',[]) if r.get('date','')>=cutoff}; seen=old.get('seen',{})
+ now=datetime.now(timezone.utc); stamp=now.isoformat(); qcut=(now-timedelta(days=7)).isoformat()
+ rows={r['id']:r for r in sorted(old.get('rows',[]),key=lambda r:r.get('date',''),reverse=True)[:500]}; seen=old.get('seen',{})
  # One-time rescan of recent filings skipped by old keyword-only classification.
  if old.get('collection_schema')!=SCHEMA: seen={}
- else: seen={k:v for k,v in seen.items() if isinstance(v,str) and v>=cutoff}
+ else: seen=dict(sorted(((k,v) for k,v in seen.items() if isinstance(v,str)),key=lambda kv:kv[1],reverse=True)[:5000])
  retry={k:v for k,v in old.get('retry_after',{}).items() if isinstance(v,(int,float)) and now.timestamp()<v<=now.timestamp()+86400} if old.get('collection_schema')==SCHEMA else {}
  ticker_map={}; exchange_map={}; name_map={}; errors=[]; major_ciks=set(); watch_ciks=[]
  sic_cache={}
@@ -287,6 +287,8 @@ def main():
   issuer=str(row.get('issuer_cik','') if ownership(row.get('form','')) else row.get('cik')); row['major']=issuer in major_ciks
   if ownership(row.get('form','')): row['ticker']=ticker_map.get(issuer,'')
   if issuer in exchange_map: row['exchange']=exchange_map[issuer]
+ rows={r['id']:r for r in sorted(rows.values(),key=lambda r:r['date'],reverse=True)[:500]}
+ entries={k:r for k,r in entries.items() if k in rows}
  pending=sorted((r for r in entries.values() if r['id'] not in seen),key=lambda r:r['date'],reverse=True)
  ready=[r for r in pending if r['id'] not in retry]
  # Alternate latest and oldest; a sustained stream of new filings cannot indefinitely
@@ -339,15 +341,11 @@ def main():
  else: sc=int(old.get('sic_cursor',0))
  for r in rows.values(): r.update(sic_cache.get(issuer_of(r),{}))
  updated=(old.get('updated') or stamp) if (pending or errors) and not processed else stamp
- queue=[r for r in pending if r['id'] not in seen][:1500]
- # Keep analysis + large-cap + recent metadata; reserve space for all three under the 1,000-row cap.
- ordered=sorted(rows.values(),key=lambda r:r['date'],reverse=True)
- chosen_rows={r['id']:r for r in ordered[:440]}
- for group,limit in (([r for r in ordered if r.get('major')],200),([r for r in ordered if r.get('matches')],360),(ordered,1000)):
-  added=0
-  for r in group:
-   if len(chosen_rows)>=1000 or added>=limit: break
-   if r['id'] not in chosen_rows: chosen_rows[r['id']]=r; added+=1
+ queue=[r for r in pending if r['id'] not in seen][:500]
+ seen=dict(sorted(seen.items(),key=lambda kv:kv[1],reverse=True)[:5000])
+ # Keep latest 500 filings, regardless of age; discard oldest first.
+ ordered=sorted(rows.values(),key=lambda r:r['date'],reverse=True)[:500]
+ chosen_rows={r['id']:r for r in ordered}
  payload={'demo':False,'updated':updated,'last_collection_attempt':stamp,'last_translation_attempt':old.get('last_translation_attempt',0),'retry_after':{k:v for k,v in retry.items() if k in {r['id'] for r in queue}},'partial':bool(errors or queue),'errors':len(errors),'processed':processed,'pending':len(queue),'rows':sorted(chosen_rows.values(),key=lambda r:r['date'],reverse=True),'seen':seen,'filing_queue':queue,'collection_schema':SCHEMA,'sic_cursor':sc+5,'sec_pause_until':now.timestamp()+1800 if blocked else 0,'feed_cursor':(cursor+4)%max(1,len(ROTATING_FEEDS)),'watch_cursor':(wc+3)%max(1,len(rest)),'queue_dropped':max(0,len(pending)-processed-len(queue))}
  # Leave headroom for Korean translations before the Worker 8 MB upload limit.
  def encoded(): return json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode('utf-8')
