@@ -421,6 +421,8 @@ def restore_metadata(data):
     for row in data.get('rows',[]):
         for m in row.get('matches',[]):
             prior=before.get((row['id'],m['category'],m['evidence']),{})
+            if not m.get('evidence_ko') and prior.get('evidence_ko'):
+                m['evidence_ko']=prior['evidence_ko']
             if prior.get('evidence_ko')==m.get('evidence_ko'):
                 for key in ('translation_model','ai_attempt_at','translation_cache_key','fallback_attempt_at'):
                     if key in prior: m.setdefault(key,prior[key])
@@ -440,8 +442,10 @@ def discard_invalid(data):
             failures=quality_checks(m['evidence'],m['evidence_ko'])
             m['quality_checks']=failures
             if failures:
+                if m.get('translation_error')!='existing_translation_rejected':
+                    m.pop('ai_attempt_at',None); m.pop('fallback_attempt_at',None)
                 m['quality_status']='needs_review'; m['translation_error']='existing_translation_rejected'
-                for key in ('evidence_ko','translation_model','translation_cache_key','verified_facts','summary_ko','quality_key','summary_key'):
+                for key in ('translation_cache_key','verified_facts','summary_ko','quality_key','summary_key'):
                     m.pop(key,None)
             else:
                 m['quality_status']='checks_passed'; m['quality_key']=key; m.pop('translation_error',None)
@@ -630,8 +634,8 @@ def translate_ai(data,limit=None):
             if eligible(m,now,'ai_attempt_at',COOLDOWN): todo.append(m)
         if todo: pending.append((row,todo))
     # 새 번역 우선, 기존 Argos/구버전 번역 업그레이드는 후순위.
-    new=[p for p in pending if any(not m.get('evidence_ko') for m in p[1])]
-    upgrade=[p for p in pending if all(m.get('evidence_ko') for m in p[1])]
+    new=[p for p in pending if any(not m.get('evidence_ko') or m.get('quality_status')!='checks_passed' for m in p[1])]
+    upgrade=[p for p in pending if all(m.get('evidence_ko') and m.get('quality_status')=='checks_passed' for m in p[1])]
     selected=interleave(new)+interleave(upgrade)
     attempted=accepted=rejected=0
     for row,todo in selected[:MAX_FILINGS]:
@@ -725,7 +729,7 @@ def fallback(data,limit=None):
     pending=[]
     for row in sorted(data['rows'],key=lambda r:r.get('date',''),reverse=True):
         for m in row.get('matches',[]):
-            if m.get('evidence_ko') or not eligible(m,now,'fallback_attempt_at',FALLBACK_COOLDOWN): continue
+            if (m.get('evidence_ko') and m.get('quality_status')=='checks_passed') or not eligible(m,now,'fallback_attempt_at',FALLBACK_COOLDOWN): continue
             found=next((cache[cache_key(m,model)] for model in (*MODELS,'argos') if cache_key(m,model) in cache),None)
             if found: remember_translation(m,*found)
             else: pending.append(m)
@@ -781,4 +785,3 @@ def main():
 
 
 if __name__=='__main__': main()
-
