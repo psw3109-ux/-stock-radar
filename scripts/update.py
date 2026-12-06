@@ -1,5 +1,7 @@
-"""Collect recent SEC filing keyword matches. No API key required."""
+"""SEC 공시 수집 V2: 기존 분류·수집 기능과 마지막 정상 상태를 보존한다."""
 import os, re, json, time, html, urllib.request, urllib.parse, urllib.error, xml.etree.ElementTree as ET
+import random, socket, copy, tempfile, base64, zlib, http.client
+from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from html.parser import HTMLParser
@@ -7,13 +9,18 @@ from extract import extract
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT/'site'/'data.json'
 FORMS = ['8-K','6-K','424B5','424B3','424B2','424B4','S-1','F-1','S-3','F-3','10-Q','10-K','20-F','40-F','SC 13D','SC 13G','13D','13G','SCHEDULE 13D','SCHEDULE 13G','S-4','F-4','EFFECT','POS AM','RW','NT 10-K','NT 10-Q','25','DEF 14A']
-# Round-robin official company submissions supplements the recent form feeds.
-# Explicit watchlist, not a live market-cap ranking.
+# 공식 기업 제출 목록을 순환 조회하여 최신 양식 피드를 보완한다.
+# 명시적인 관심 목록이며 실시간 시가총액 순위가 아니다.
 MAJOR = 'AAPL MSFT NVDA AMZN GOOGL GOOG META TSLA AVGO BRK-B JPM WMT LLY V XOM UNH COST ORCL AMD NFLX PLTR MU INTC TSM ASML ARM COIN MSTR'.split()
 WATCH = ['LICN'] + MAJOR
 BASE_FEEDS = ['8-K','6-K','424B5','424B3','S-1','F-1','S-3','F-3','10-Q','10-K','20-F','SCHEDULE 13D','SCHEDULE 13G']
 ROTATING_FEEDS = [f for f in FORMS if f not in BASE_FEEDS]
-SCHEMA = 57
+SCHEMA = 57  # 수집 분류 규칙은 동일하므로 강제 전체 재수집하지 않음
+COLLECTION_LIMIT = 5_600_000
+STATE_LIMIT = 7_900_000
+TICKER_TTL = 86400
+SEC_RETRIES = 2
+TRANSLATION_FIELDS = ("evidence_ko", "translation_model", "ai_attempt_at", "translation_cache_key", "quality_status", "quality_checks", "verified_facts", "summary_ko", "translation_error", "fallback_attempt_at", "quality_key", "summary_key")
 RULES = {
  'ATM': r'\bat[- ]the[- ]market (?:offering|sales|equity|program|issuance)|\bequity distribution agreement\b',
  '증자·공모': r'\bregistered direct offering\b|\bpublic offering of (?:our |its )?(?:common |ordinary )?shares\b|\bsecurities purchase agreement\b|\bprivate placement\b|\bunderwriting agreement\b',
@@ -28,8 +35,7 @@ RULES.update({
  '지분공시': r'\b(?:schedule\s+13[DG](?:/A)?|beneficial ownership report|percent(?:age)? of class represented by amount|aggregate amount beneficially owned)\b',
  '특별 배당': r'\b(?:special (?:cash |stock )?dividend|extraordinary (?:cash |stock )?dividend|one[- ]time (?:cash |stock )?dividend|special distribution to (?:shareholders|stockholders))\b',
 })
-# Separate business events from the legacy combined label. These are keyword
-# candidates, not determinations that a deal is legally binding or completed.
+# 기업 사건을 세분화한다. 키워드 후보이며 계약의 구속력이나 종결을 확정하지 않는다.
 RULES.pop('인수합병·파트너십', None)
 BUSINESS_RULES = {
  '파트너십·협력계약': (
@@ -63,41 +69,141 @@ def classify(text):
   if m:
    context=text[max(0,m.start()-240):m.end()+420].strip()
    out.append({'category':label,'evidence':context,'facts':extract(label,context)})
- # Prefer specific event language over generic references when selecting evidence.
+ # 일반적 언급보다 구체적인 사건 표현을 우선한다.
  for label,patterns in BUSINESS_RULES.items():
   m=next((m for pattern in patterns if (m:=re.search(pattern,text,re.I))),None)
   if m:
    context=text[max(0,m.start()-240):m.end()+420].strip()
-   # Keep original evidence; do not invent transaction amount, counterparty or status.
+   # 원문 근거를 보존하고 거래금액·상대방·상태를 추정하지 않는다.
    out.append({'category':label,'evidence':context,'facts':[]})
  return out
 class SECBlocked(RuntimeError):
- pass
+ def __init__(self, code, pause_until, url):
+  self.code=code; self.pause_until=pause_until
+  super().__init__(f'HTTP {code}; SEC access restricted; pause_until={pause_until}; {url}')
+
+class SECRequestError(RuntimeError):
+ def __init__(self, code, url):
+  self.code=code
+  super().__init__(f'{code}: {url}')
+
 class FilingTooLarge(ValueError):
  pass
+
+class RunBudgetExceeded(TimeoutError):
+ pass
+
 def report_error(label, error, errors):
  msg=f'{label}: {type(error).__name__}: {error}'
  errors.append(msg)
  print(msg, flush=True)
-def get(url, maxbytes=8_000_000):
- if urllib.parse.urlparse(url).hostname not in ('www.sec.gov','data.sec.gov'): raise ValueError('Non-SEC URL')
- time.sleep(.75)
- req=urllib.request.Request(url,headers={'User-Agent':os.environ['SEC_USER_AGENT'],'Accept-Encoding':'identity','Accept':'*/*'})
+
+def retry_after_seconds(value, default=1800):
+ # Retry-After는 초 단위 또는 HTTP 날짜일 수 있다.
  try:
-  with urllib.request.urlopen(req,timeout=10) as r:
-   size=r.headers.get('Content-Length','')
-   if size.isdigit() and int(size)>maxbytes: raise FilingTooLarge(f'Filing exceeds {maxbytes} byte download limit: {url}')
-   raw=r.read(maxbytes+1)
-   if len(raw)>maxbytes: raise FilingTooLarge(f'Filing exceeds {maxbytes} byte download limit: {url}')
-   return raw.decode('utf-8','replace')
- except urllib.error.HTTPError as e:
-  if e.code in (403,429):
-   retry=e.headers.get('Retry-After','not specified') if e.headers else 'not specified'
-   raise SECBlocked(f'HTTP {e.code}; SEC access restricted; Retry-After={retry}; {url}') from None
-  raise RuntimeError(f'HTTP {e.code}: {url}') from None
-def feed(form):
+  if str(value).strip().isdigit(): return max(0,int(value))
+  dt=parsedate_to_datetime(value)
+  if dt.tzinfo is None: dt=dt.replace(tzinfo=timezone.utc)
+  return max(0,dt.timestamp()-time.time())
+ except (TypeError,ValueError,OverflowError,AttributeError): return default
+
+def error_code(error):
+ return getattr(error,'code',type(error).__name__)
+
+def get(url, maxbytes=8_000_000, deadline=None):
+ # 접근 제한 응답은 재시도하지 않는다. 전체 요청 간격도 유지한다.
+ u=urllib.parse.urlparse(url)
+ if u.scheme!='https' or u.hostname not in ('www.sec.gov','data.sec.gov'): raise ValueError('Non-SEC URL')
+ req=urllib.request.Request(url,headers={'User-Agent':os.environ['SEC_USER_AGENT'],'Accept-Encoding':'identity','Accept':'*/*'})
+ for attempt in range(SEC_RETRIES+1):
+  if deadline is not None and deadline-time.monotonic()<1: raise RunBudgetExceeded('SEC request deferred by run budget')
+  time.sleep(.75)
+  timeout=10 if deadline is None else min(10,max(.1,deadline-time.monotonic()))
+  try:
+   with urllib.request.urlopen(req,timeout=timeout) as r:
+    target=urllib.parse.urlparse(r.geturl())
+    if target.scheme!='https' or target.hostname not in ('www.sec.gov','data.sec.gov'): raise ValueError('Non-SEC redirect')
+    size=r.headers.get('Content-Length','')
+    if size.isdigit() and int(size)>maxbytes: raise FilingTooLarge(f'Filing exceeds {maxbytes} byte download limit: {url}')
+    raw=r.read(maxbytes+1)
+    if len(raw)>maxbytes: raise FilingTooLarge(f'Filing exceeds {maxbytes} byte download limit: {url}')
+    return raw.decode('utf-8','replace')
+  except urllib.error.HTTPError as e:
+   code=e.code; wait=retry_after_seconds(e.headers.get('Retry-After') if e.headers else None)
+   e.close()
+   if code in (403,429):
+    raise SECBlocked(code,time.time()+max(1800,wait) if code==429 else time.time()+1800,url) from None
+   if code not in (502,503,504): raise SECRequestError(code,url) from None
+  except (urllib.error.URLError,TimeoutError,socket.timeout,ConnectionError,http.client.IncompleteRead,http.client.RemoteDisconnected) as e:
+   code=type(e).__name__
+  if attempt==SEC_RETRIES: raise SECRequestError(code,url)
+  delay=2**(attempt+1)+random.uniform(0,1)
+  if deadline is not None and time.monotonic()+delay+1>=deadline: raise RunBudgetExceeded('Retry deferred by run budget')
+  print(f'SEC retry {attempt+1}/{SEC_RETRIES}: {code}; {delay:.2f}s',flush=True)
+  time.sleep(delay)
+
+def encode_state(state):
+ return json.dumps(state,ensure_ascii=False,separators=(',',':'),allow_nan=False).encode('utf-8')
+
+def atomic_save(state, limit=STATE_LIMIT):
+ raw=encode_state(state)
+ if len(raw)>limit: raise ValueError(f'State exceeds {limit} byte budget')
+ DATA.parent.mkdir(parents=True,exist_ok=True)
+ tmp=None
+ try:
+  with tempfile.NamedTemporaryFile(dir=DATA.parent,prefix=DATA.name+'.',suffix='.tmp',delete=False) as f:
+   tmp=Path(f.name); f.write(raw); f.flush(); os.fsync(f.fileno())
+  os.replace(tmp,DATA)
+ finally:
+  if tmp is not None: tmp.unlink(missing_ok=True)
+
+def valid_state(state):
+ return isinstance(state,dict) and state.get('demo') is False and bool(state.get('updated')) and isinstance(state.get('rows'),list) and all(isinstance(r,dict) and isinstance(r.get('id'),str) and isinstance(r.get('date'),str) and isinstance(r.get('matches'),list) for r in state['rows'])
+
+def preserve_and_pause(old, code, status, pause_until=0, metrics=None, ticker_cache=None):
+ # 복구 가능한 오류는 기존 행, 큐, 번역, 정상 갱신 시각을 그대로 둔다.
+ if not valid_state(old):
+  raise SystemExit(f'{status}: no previous valid live state; refusing to publish')
+ state=copy.deepcopy(old)
+ state.update(last_collection_attempt=datetime.now(timezone.utc).isoformat(),
+              last_error_code=code,collection_status=status,partial=True,
+              errors=max(1,int(old.get('errors',0))),
+              sec_pause_until=max(old.get('sec_pause_until',0),pause_until))
+ state['collection_metrics']=metrics if metrics is not None else {'discovered':0,'processed':0,'deferred':len(old.get('filing_queue',[])),'evicted':0,'failed':0,'committed':False}
+ if ticker_cache is not None: state['ticker_cache']=ticker_cache
+ # 기존 번역이 포함된 상태는 5.6MB를 넘을 수 있으므로 보존에는 업로드 상한을 사용한다.
+ if len(encode_state(state))>STATE_LIMIT and ticker_cache is not None:
+  if 'ticker_cache' in old: state['ticker_cache']=old['ticker_cache']
+  else: state.pop('ticker_cache',None)
+ if len(encode_state(state))>STATE_LIMIT:
+  print('WARNING: no headroom for status metadata; original state retained',flush=True)
+ else:
+  atomic_save(state)
+ print(f'WARNING: {status}; {code}; preserving last live state',flush=True)
+ # 기존 워크플로의 Push가 계속 실행되도록 복구 가능 장애는 정상 종료한다.
+ raise SystemExit(0)
+
+def pack_ticker_cache(records, now):
+ raw=json.dumps(records,ensure_ascii=False,separators=(',',':')).encode('utf-8')
+ return {'version':1,'fetched_at':now,'encoding':'zlib+base64',
+         'records':base64.b64encode(zlib.compress(raw,6)).decode('ascii')}
+
+def unpack_ticker_cache(cache):
+ # 압축 해제 상한을 두고 손상된 캐시는 사용하지 않는다.
+ try:
+  if cache.get('version')!=1 or cache.get('encoding')!='zlib+base64': return []
+  packed=base64.b64decode(cache['records'],validate=True)
+  obj=zlib.decompressobj(); raw=obj.decompress(packed,8_000_001)
+  if len(raw)>8_000_000 or not obj.eof or obj.unused_data or obj.unconsumed_tail: return []
+  records=json.loads(raw)
+  if not isinstance(records,list) or not records: return []
+  if not all(isinstance(r,list) and len(r)==4 and all(isinstance(v,str) for v in r) and r[0].isdigit() and r[1] for r in records): return []
+  return records
+ except (TypeError,ValueError,KeyError,AttributeError,zlib.error): return []
+
+def feed(form,deadline=None):
  url='https://www.sec.gov/cgi-bin/browse-edgar?'+urllib.parse.urlencode({'action':'getcurrent','type':form,'owner':'include' if ownership(form) else 'exclude','count':100,'output':'atom'})
- root=ET.fromstring(get(url)); out=[]
+ root=ET.fromstring(get(url,deadline=deadline)); out=[]
  for e in root.findall('a:entry',NS):
   title=e.findtext('a:title','',NS); link=e.find('a:link',NS)
   if link is None: continue
@@ -125,8 +231,7 @@ def document_text(raw):
   text=re.search(r'<TEXT>(.*)',doc,re.I|re.S)
   if text: parts.append(plain(text.group(1)))
  return ' '.join(parts) if parts else ''
-# SEC filing-detail table: select primary document and the same exhibit types
-# used by document_text; do not download graphics or XBRL data files.
+# 공시 상세 표에서 본문과 필요한 첨부만 선택하며 이미지와 XBRL 파일은 제외한다.
 class FilingIndex(HTMLParser):
  def __init__(self):
   super().__init__(convert_charrefs=True); self.in_row=False; self.cell=None; self.cells=[]; self.links=[]; self.rows=[]
@@ -156,19 +261,19 @@ def selected_docs(index_html,index_url,form):
   if u.path in ('/ix','/ixviewer/doc/action') or u.path.startswith('/ixviewer/'):
    target=urllib.parse.urljoin(index_url,urllib.parse.parse_qs(u.query).get('doc',[''])[0]); u=urllib.parse.urlparse(target)
   if u.scheme!='https' or u.hostname!='www.sec.gov' or not u.path.startswith(folder): continue
-  # Keep unsupported attachments in the list so a partial result is not called complete.
+  # 미지원 첨부도 목록에 남겨 부분 수집을 완료로 오인하지 않도록 한다.
   size=cells[4].replace(',','').strip() if len(cells)>4 else ''
   result[target]=(0 if primary else (1 if typ.startswith('EX-99') else 2),typ,target,int(size) if size.isdigit() else None)
  return sorted(result.values(),key=lambda d:(d[0],d[3] or 0))
 
 def ownership_issuer(raw):
- # SEC complete submission header explicitly identifies the subject company.
+ # 전체 제출 헤더에서 명시적인 대상 기업을 찾는다.
  head=raw[:250000].split('<DOCUMENT>',1)[0]
  subject=re.search(r'(?im)^\s*SUBJECT COMPANY:\s*$(.*?)(?=^\s*(?:FILED BY|REPORTING-OWNER|FILER|OWNER DATA):|\Z)',head,re.S|re.M|re.I)
  if subject:
   cik=re.search(r'CENTRAL INDEX KEY:\s*(\d{1,10})',subject.group(1),re.I)
   if cik:return str(int(cik.group(1)))
- # XML schema variations: use only an explicit issuer identifier, not reporting owner.
+ # 보고자가 아닌 명시적인 발행사 식별자만 사용한다.
  match=re.search(r'<(?:[\w.-]+:)?issuerCik>\s*(\d{1,10})\s*</(?:[\w.-]+:)?issuerCik>',raw,re.I)
  return str(int(match.group(1))) if match else ''
 
@@ -178,14 +283,14 @@ def apply_issuer(r,raw):
   if cik:r['issuer_cik']=cik
 
 def fetch_filing(r,deadline):
- # The complete submission is efficient for ordinary small filings.
+ # 일반적인 소형 공시는 전체 제출 파일을 사용하는 편이 효율적이다.
  try:
-  raw=get(r['raw']); apply_issuer(r,raw); text=document_text(raw)
+  raw=get(r['raw'],deadline=deadline); apply_issuer(r,raw); text=document_text(raw)
   if not text: raise ValueError('No parseable filing text')
   return text,[]
  except FilingTooLarge:
   print(f'{r["id"]}: large complete submission; using document index',flush=True)
- docs=selected_docs(get(r['url'],2_000_000),r['url'],r['form'])
+ docs=selected_docs(get(r['url'],2_000_000,deadline=deadline),r['url'],r['form'])
  if not docs or docs[0][0]!=0: raise ValueError('Primary document missing in filing index')
  texts=[]; issues=[]; budget=48_000_000; primary_ok=False
  for i,(priority,typ,url,size) in enumerate(docs):
@@ -197,7 +302,7 @@ def fetch_filing(r,deadline):
   if size is not None and size>limit:
    issues.append(f'{typ}: individual document exceeds {limit} byte budget'); continue
   try:
-   raw=get(url,limit); budget-=len(raw.encode('utf-8')); apply_issuer(r,raw) if priority==0 else None
+   raw=get(url,limit,deadline=deadline); budget-=len(raw.encode('utf-8')); apply_issuer(r,raw) if priority==0 else None
    text=plain(raw)
    if not text: raise ValueError('Empty document text')
    texts.append(text)
@@ -230,13 +335,20 @@ def sic_info(data):
 
 def main():
  if '@' not in os.environ.get('SEC_USER_AGENT',''): raise SystemExit('Set SEC_USER_AGENT to project name and real contact email.')
- old=json.loads(DATA.read_text()) if DATA.exists() else {}
+ old=json.loads(DATA.read_text(encoding='utf-8')) if DATA.exists() else {}
+ if not isinstance(old,dict): raise SystemExit('Invalid previous state')
+ if old and not old.get('demo') and not valid_state(old): raise SystemExit('Invalid previous live state')
+ old=copy.deepcopy(old)
  if old.get('demo'): old={}
  if old.get('sec_pause_until',0)>time.time():
   print('SEC access pause active; preserving dataset.',flush=True); return
+ run_deadline=time.monotonic()+210
  now=datetime.now(timezone.utc); stamp=now.isoformat(); qcut=(now-timedelta(days=7)).isoformat()
- rows={r['id']:r for r in sorted(old.get('rows',[]),key=lambda r:r.get('date',''),reverse=True)[:500]}; seen=old.get('seen',{})
- # One-time rescan of recent filings skipped by old keyword-only classification.
+ rows={r['id']:copy.deepcopy(r) for r in old.get('rows',[])}; seen=dict(old.get('seen',{}))
+ prior_ids=set(rows)|set(seen)|{r['id'] for r in old.get('filing_queue',[])}
+ discovered_ids=set(); failed_ids=set(); processed_ids=set(); evicted_ids=set()
+ last_error=None; blocked_until=0
+ # 스키마 변경 시 이전 키워드 분류에서 누락된 공시를 한 번 재수집한다.
  if old.get('collection_schema')!=SCHEMA: seen={}
  else: seen=dict(sorted(((k,v) for k,v in seen.items() if isinstance(v,str)),key=lambda kv:kv[1],reverse=True)[:5000])
  retry={k:v for k,v in old.get('retry_after',{}).items() if isinstance(v,(int,float)) and now.timestamp()<v<=now.timestamp()+86400} if old.get('collection_schema')==SCHEMA else {}
@@ -252,69 +364,97 @@ def main():
   if mapped: exchange_map.setdefault(cik,mapped)
   if t in MAJOR: major_ciks.add(cik)
   if t in WATCH: watch_ciks.append((WATCH.index(t),cik))
- try:
-  data=json.loads(get('https://www.sec.gov/files/company_tickers_exchange.json'))
-  for row in data['data']:
-   c=dict(zip(data['fields'],row)); add_company(c['cik'],c['ticker'],c.get('name',''),c.get('exchange',''))
- except SECBlocked as e: report_error('Ticker map',e,errors); raise SystemExit('SEC access restricted; preserve existing dataset.')
- except Exception as e:
-  report_error('Exchange ticker map',e,errors)
+ # 티커 캐시는 원격 상태에도 포함되어 새 Actions 러너에서도 유지된다.
+ cache=old.get('ticker_cache') or {}; records=unpack_ticker_cache(cache)
+ fetched=cache.get('fetched_at',0) if isinstance(cache,dict) else 0
+ fresh=bool(records and isinstance(fetched,(int,float)) and 0<=time.time()-fetched<TICKER_TTL)
+ if records and isinstance(cache.get('retry_at'),(int,float)) and cache['retry_at']>time.time(): fresh=True
+ if not fresh:
+  new_records=[]
   try:
-   for c in json.loads(get('https://www.sec.gov/files/company_tickers.json')).values(): add_company(c['cik_str'],c['ticker'],c.get('title',''))
-  except SECBlocked as e: report_error('Ticker map',e,errors); raise SystemExit('SEC access restricted; preserve existing dataset.')
-  except Exception as e: report_error('Ticker map',e,errors)
- if not ticker_map: raise SystemExit('SEC ticker map unavailable; preserve existing dataset.')
+   data=json.loads(get('https://www.sec.gov/files/company_tickers_exchange.json',deadline=run_deadline))
+   for row in data['data']:
+    c=dict(zip(data['fields'],row)); new_records.append([str(int(c['cik'])),str(c['ticker']).upper(),str(c.get('name','')),str(c.get('exchange','') or '')])
+   if not new_records or not all(r[1] for r in new_records): raise ValueError('Empty or invalid exchange ticker map')
+  except SECBlocked as e:
+   report_error('Ticker map',e,errors); preserve_and_pause(old,e.code,'sec_blocked',e.pause_until)
+  except Exception as e:
+   report_error('Exchange ticker map',e,errors); last_error=error_code(e); new_records=[]
+   try:
+    if records: raise ValueError('Using cached exchange map')
+    for c in json.loads(get('https://www.sec.gov/files/company_tickers.json',deadline=run_deadline)).values():
+     new_records.append([str(int(c['cik_str'])),str(c['ticker']).upper(),str(c.get('title','')),''])
+    if not new_records or not all(r[1] for r in new_records): raise ValueError('Empty or invalid ticker map')
+   except SECBlocked as e:
+    report_error('Ticker map',e,errors); preserve_and_pause(old,e.code,'sec_blocked',e.pause_until)
+   except Exception as e:
+    report_error('Ticker map',e,errors); last_error=error_code(e); new_records=[]
+  if new_records:
+   records=new_records; cache=pack_ticker_cache(records,time.time())
+  elif records:
+   cache=dict(cache); cache['retry_at']=time.time()+900
+   print('WARNING: ticker refresh failed; using last valid cache',flush=True)
+  else:
+   preserve_and_pause(old,last_error or 'TICKER_MAP_UNAVAILABLE','ticker_unavailable',time.time()+300)
+ for record in records: add_company(*record)
+ if not ticker_map: preserve_and_pause(old,'TICKER_MAP_EMPTY','ticker_unavailable',time.time()+300)
+ expired_pending={r['id'] for r in old.get('filing_queue',[]) if r.get('date','')<qcut and r.get('id') not in seen}
  entries={r['id']:r for r in old.get('filing_queue',[]) if r.get('date','')>=qcut and r.get('id') not in seen}
  successful=0; blocked=False
  cursor=int(old.get('feed_cursor',0))%max(1,len(ROTATING_FEEDS)); rotation=[ROTATING_FEEDS[(cursor+i)%len(ROTATING_FEEDS)] for i in range(min(4,len(ROTATING_FEEDS)))]
  for form in BASE_FEEDS+rotation:
   try:
-   for r in feed(form):
+   for r in feed(form,deadline=run_deadline):
     if r['cik'] in ticker_map or ownership(r['form']):
+     if r['id'] not in prior_ids: discovered_ids.add(r['id'])
      if r['id'] not in entries or r.get('issuer_cik') or not entries[r['id']].get('issuer_cik'): entries[r['id']]=r
    successful+=1
-  except SECBlocked as e: report_error(form,e,errors); blocked=True; break
-  except Exception as e: report_error(form,e,errors)
- # The company API is independent of keyword classification. LICN is checked explicitly;
- # other watchlist CIKs are checked in small rotating groups, not all every run.
+  except SECBlocked as e: report_error(form,e,errors); blocked=True; blocked_until=max(blocked_until,e.pause_until); last_error=e.code; break
+  except Exception as e: report_error(form,e,errors); last_error=error_code(e)
+ # 기업 API는 키워드 분류와 독립적으로 LICN 및 관심 기업 일부를 순환 확인한다.
  ciks=list(dict.fromkeys(c for _,c in sorted(watch_ciks))); lc=[c for _,c in watch_ciks if ticker_map.get(c)=='LICN']
  rest=[c for c in ciks if c not in lc]; wc=int(old.get('watch_cursor',0))%max(1,len(rest))
  chosen=lc[:1]+[rest[(wc+i)%len(rest)] for i in range(min(3,len(rest)))] if rest else lc[:1]
  if not blocked:
   for cik in chosen:
    try:
-    company_data=json.loads(get(f'https://data.sec.gov/submissions/CIK{int(cik):010d}.json'))
+    company_data=json.loads(get(f'https://data.sec.gov/submissions/CIK{int(cik):010d}.json',deadline=run_deadline))
     info=sic_info(company_data)
     if info: sic_cache[cik]=info
     for r in submission_rows(cik,company_data,now):
+     if r['id'] not in prior_ids: discovered_ids.add(r['id'])
      if r['id'] not in entries or not ownership(r['form']): entries[r['id']]=r
     successful+=1
-   except SECBlocked as e: report_error('Submissions '+cik,e,errors); blocked=True; break
-   except Exception as e: report_error('Submissions '+cik,e,errors)
- if not successful: raise SystemExit('All SEC feeds failed; preserve existing dataset.')
+   except SECBlocked as e: report_error('Submissions '+cik,e,errors); blocked=True; blocked_until=max(blocked_until,e.pause_until); last_error=e.code; break
+   except Exception as e: report_error('Submissions '+cik,e,errors); last_error=error_code(e)
+ if not successful:
+  preserve_and_pause(old,last_error or 'ALL_FEEDS_FAILED','sec_blocked' if blocked else 'feeds_unavailable',blocked_until if blocked else time.time()+300,metrics={'discovered':len(discovered_ids),'processed':0,'deferred':len(old.get('filing_queue',[])),'evicted':0,'failed':0,'source_errors':len(errors),'committed':False},ticker_cache=cache)
  def metadata(r):
   row={k:v for k,v in r.items() if k!='raw'}; issuer=r.get('issuer_cik','') if ownership(r['form']) else r['cik']; row.update(ticker=ticker_map.get(issuer,''),exchange=exchange_map.get(issuer,''),major=issuer in major_ciks);
   if ownership(r['form']) and issuer in name_map: row['company']=name_map[issuer]
   row.update(sic_cache.get(issuer,{}))
   return row
- # Publish metadata even when the primary document is huge, delayed, or no keyword matches.
+ # 본문이 크거나 지연되거나 키워드가 없어도 메타데이터를 제공한다.
  entries={k:r for k,r in entries.items() if (r['cik'] in ticker_map or ownership(r['form'])) and r['date']>=qcut}
+ discovered_ids.intersection_update(entries)
  for r in entries.values():
   row=rows.get(r['id'])
-  if row is None: rows[r['id']]={**metadata(r),'matches':[],'body_status':'archived' if r['id'] in seen else 'pending'}
+  if row is None: rows[r['id']]={**metadata(r),'matches':[],'body_status':'archived' if r['id'] in seen else 'pending','index_eligible':False,'ads_eligible':False}
   else:
    if ownership(r['form']) and not r.get('issuer_cik') and row.get('issuer_cik'): r['issuer_cik']=row['issuer_cik']
-   row.update(metadata(r)); row.setdefault('body_status','matched' if row.get('matches') else 'pending')
+   row.update({k:v for k,v in metadata(r).items() if v not in ('',None) or k not in row}); row.setdefault('body_status','matched' if row.get('matches') else 'pending')
  for row in rows.values():
   issuer=str(row.get('issuer_cik','') if ownership(row.get('form','')) else row.get('cik')); row['major']=issuer in major_ciks
-  if ownership(row.get('form','')): row['ticker']=ticker_map.get(issuer,'')
+  if ownership(row.get('form','')) and issuer in ticker_map: row['ticker']=ticker_map[issuer]
   if issuer in exchange_map: row['exchange']=exchange_map[issuer]
+ all_row_ids=set(rows)
  rows={r['id']:r for r in sorted(rows.values(),key=lambda r:r['date'],reverse=True)[:500]}
+ evicted_ids.update(all_row_ids-set(rows))
+ evicted_pending={k for k in entries if k not in rows and k not in seen}
  entries={k:r for k,r in entries.items() if k in rows}
  pending=sorted((r for r in entries.values() if r['id'] not in seen),key=lambda r:r['date'],reverse=True)
  ready=[r for r in pending if r['id'] not in retry]
- # Alternate latest and oldest; a sustained stream of new filings cannot indefinitely
- # starve older queued items. LICN and large-cap are given a bounded priority slot.
+ # 최신·오래된 대기 공시를 교차 처리하고 LICN 및 대형주에 제한된 우선 슬롯을 준다.
  priority=sorted((r for r in ready if ticker_map.get(r['cik'])=='LICN' or r['cik'] in major_ciks),key=lambda r:ticker_map.get(r['cik'])!='LICN')
  candidates=[]; used=set()
  for i in range(max(len(ready),len(priority))):
@@ -322,21 +462,21 @@ def main():
    if r['id'] not in used: candidates.append(r); used.add(r['id'])
   if len(candidates)>=30: break
  print(f'{len(entries)} entries, {len(pending)} pending, {len(candidates)} candidates',flush=True)
- processed=0; deadline=time.monotonic()+100
+ processed=0; deadline=min(run_deadline,time.monotonic()+100)
  for r in candidates[:30]:
   if blocked or time.monotonic()>deadline: break
   prev=rows[r['id']]
   try:
    text,issues=fetch_filing(r,deadline); matches=classify(text)
    if issues:
+    failed_ids.add(r['id']); last_error='PARTIAL_DOCUMENT'
     report_error(r['id'],ValueError('Partial filing: '+'; '.join(issues[:4])),errors); retry[r['id']]=now.timestamp()+3600
     by_cat={m['category']:m for m in prev.get('matches',[])}
     for m in matches: by_cat.setdefault(m['category'],m)
     matches=list(by_cat.values())
    else:
-    seen[r['id']]=stamp; processed+=1; retry.pop(r['id'],None)
-   # Major company without keywords: translate a short actual primary/exhibit excerpt,
-   # explicitly labelled as excerpt, not a generated summary. Other no-match filings remain searchable metadata.
+    seen[r['id']]=stamp; processed+=1; processed_ids.add(r['id']); retry.pop(r['id'],None)
+   # 키워드가 없는 대형주에는 발췌문을 제공하고 그 외에는 검색 가능한 메타데이터를 유지한다.
    if ownership(r['form']) and not any(m['category']=='지분공시' for m in matches) and text.strip():
     matches.insert(0,{'category':'지분공시','evidence':text[:720].strip(),'facts':[]})
    if not matches and r['cik'] in major_ciks and text.strip() and not ownership(r['form']):
@@ -344,33 +484,50 @@ def main():
    prior={(m['category'],m['evidence']):m for m in prev.get('matches',[])}
    for m in matches:
     old_m=prior.get((m['category'],m['evidence']),{})
-    for k in ('evidence_ko','translation_model','ai_attempt_at'):
+    for k in TRANSLATION_FIELDS:
      if k in old_m: m[k]=old_m[k]
-   rows[r['id']]={**metadata(r),'matches':matches,'partial_document':bool(issues),'body_status':'partial' if issues else 'matched' if matches else 'no_match'}
-  except SECBlocked as e: report_error(r['id'],e,errors); blocked=True; break
-  except Exception as e: report_error(r['id'],e,errors); retry[r['id']]=now.timestamp()+1800; prev['body_status']='retry' if not prev.get('matches') else 'partial'
- # Bounded incremental enrichment; reuse existing submissions and retained SIC metadata.
- # Missing codes remain unknown; no sector guesses from company names or keywords.
+   rows[r['id']]={**metadata(r),'matches':matches,'partial_document':bool(issues),'body_status':'partial' if issues else 'matched' if matches else 'no_match','summary_ko':'','index_candidate':False,'index_eligible':False,'ads_eligible':False,'quality_status':'pending'}
+  except SECBlocked as e: failed_ids.add(r['id']); report_error(r['id'],e,errors); blocked=True; blocked_until=max(blocked_until,e.pause_until); last_error=e.code; break
+  except RunBudgetExceeded: break
+  except Exception as e: failed_ids.add(r['id']); last_error=error_code(e); report_error(r['id'],e,errors); retry[r['id']]=now.timestamp()+1800; prev['body_status']='retry' if not prev.get('matches') else 'partial'
+ # SIC는 제한된 범위에서 보강하고 알 수 없는 산업은 추정하지 않는다.
  if not blocked:
   missing=list(dict.fromkeys(issuer_of(r) for r in sorted(rows.values(),key=lambda r:r['date'],reverse=True) if issuer_of(r) in ticker_map and issuer_of(r) not in sic_cache))
   sc=int(old.get('sic_cursor',0))%max(1,len(missing))
   for cik in ([missing[(sc+i)%len(missing)] for i in range(min(5,len(missing)))] if missing else []):
    try:
-    info=sic_info(json.loads(get(f'https://data.sec.gov/submissions/CIK{int(cik):010d}.json')))
+    info=sic_info(json.loads(get(f'https://data.sec.gov/submissions/CIK{int(cik):010d}.json',deadline=run_deadline)))
     if info: sic_cache[cik]=info
-   except SECBlocked as e: report_error('SIC '+cik,e,errors); blocked=True; break
-   except Exception as e: report_error('SIC '+cik,e,errors)
+   except SECBlocked as e: report_error('SIC '+cik,e,errors); blocked=True; blocked_until=max(blocked_until,e.pause_until); last_error=e.code; break
+   except Exception as e: report_error('SIC '+cik,e,errors); last_error=error_code(e)
  else: sc=int(old.get('sic_cursor',0))
  for r in rows.values(): r.update(sic_cache.get(issuer_of(r),{}))
- updated=(old.get('updated') or stamp) if (pending or errors) and not processed else stamp
+ # 정상 수집 시각과 실행 시도 시각을 분리한다.
+ updated=stamp if processed or discovered_ids or (not blocked and not errors) else (old.get('updated') or stamp)
+ last_complete=stamp if not blocked and not errors else old.get('last_complete_collection',old.get('updated'))
  queue=[r for r in pending if r['id'] not in seen][:500]
  seen=dict(sorted(seen.items(),key=lambda kv:kv[1],reverse=True)[:5000])
- # Keep latest 500 filings, regardless of age; discard oldest first.
+ # 최신 500건을 유지하고 오래된 행은 먼저 제외한다.
  ordered=sorted(rows.values(),key=lambda r:r['date'],reverse=True)[:500]
  chosen_rows={r['id']:r for r in ordered}
- payload={'demo':False,'updated':updated,'last_collection_attempt':stamp,'last_translation_attempt':old.get('last_translation_attempt',0),'retry_after':{k:v for k,v in retry.items() if k in {r['id'] for r in queue}},'partial':bool(errors or queue),'errors':len(errors),'processed':processed,'pending':len(queue),'rows':sorted(chosen_rows.values(),key=lambda r:r['date'],reverse=True),'seen':seen,'filing_queue':queue,'collection_schema':SCHEMA,'sic_cursor':sc+5,'sec_pause_until':now.timestamp()+1800 if blocked else 0,'feed_cursor':(cursor+4)%max(1,len(ROTATING_FEEDS)),'watch_cursor':(wc+3)%max(1,len(rest)),'queue_dropped':max(0,len(pending)-processed-len(queue))}
- # Leave headroom for Korean translations before the Worker 8 MB upload limit.
- def encoded(): return json.dumps(payload,ensure_ascii=False,separators=(',',':')).encode('utf-8')
- if len(encoded())>5_600_000: raise SystemExit('Dataset exceeds 5.6 MB safe collection budget; preserving previous server state. No silent row removal.')
- DATA.write_bytes(encoded()); print(f'{processed} processed, {len(payload["rows"])} rows, {len(queue)} queued, {len(errors)} errors',flush=True); print('\n'.join(errors[:10]))
+ metrics={'discovered':len(discovered_ids),'processed':len(processed_ids),'deferred':len(queue),'evicted':len(evicted_ids),'failed':len(failed_ids),'evicted_pending':len(evicted_pending),'source_errors':len(errors),'expired_pending':len(expired_pending)}
+ # 기존 상태의 번역 관련 필드를 유지하고 수집 관련 필드만 갱신한다.
+ payload={**old,'demo':False,'updated':updated,'last_collection_attempt':stamp,'last_complete_collection':last_complete,'last_translation_attempt':old.get('last_translation_attempt',0),'retry_after':{k:v for k,v in retry.items() if k in {r['id'] for r in queue}},'partial':bool(errors or queue),'errors':len(errors),'processed':processed,'pending':len(queue),'rows':sorted(chosen_rows.values(),key=lambda r:r['date'],reverse=True),'seen':seen,'filing_queue':queue,'collection_schema':SCHEMA,'sic_cursor':sc+5,'sec_pause_until':blocked_until if blocked else 0,'feed_cursor':(cursor+4)%max(1,len(ROTATING_FEEDS)),'watch_cursor':(wc+3)%max(1,len(rest)),'queue_dropped':len(evicted_pending|expired_pending),'ticker_cache':cache,'collection_metrics':metrics,'last_error_code':last_error,'collection_status':'sec_blocked' if blocked else 'partial' if errors or queue else 'ok'}
+ # 5.6MB 초과 시 신규 후보를 게시하지 않고 이전 상태를 보존한다.
+ if len(encode_state(payload))>COLLECTION_LIMIT:
+  metrics['committed']=False
+  preserve_and_pause(old,'COLLECTION_SIZE_LIMIT','size_limit',blocked_until,metrics,cache)
+ metrics['committed']=True
+ # 재시도 결과가 달라진 행은 번역 단계에서 다시 품질을 평가해야 한다.
+ for r in payload['rows']:
+  if not r.get('matches') or r.get('body_status')!='matched':
+   r.update(summary_ko='',index_candidate=False,content_candidate=False,index_eligible=False,ads_eligible=False,quality_status='needs_review')
+ if len(encode_state(payload))>COLLECTION_LIMIT:
+  metrics['committed']=False
+  preserve_and_pause(old,'COLLECTION_SIZE_LIMIT','size_limit',blocked_until,metrics,cache)
+ atomic_save(payload,COLLECTION_LIMIT)
+ print(json.dumps(metrics,ensure_ascii=False),flush=True)
+ print(f'{processed} processed, {len(payload["rows"])} rows, {len(queue)} queued, {len(errors)} errors',flush=True)
+ print('\n'.join(errors[:10]))
+
 if __name__=='__main__': main()
