@@ -45,11 +45,11 @@ jobs:
           data = json.loads(p.read_text())
           old = json.loads(Path('site/previous.json').read_text())
           now = int(time.time())
-          last = old.get('last_translation_attempt', 0)
+          last = old.get('last_fallback_attempt', 0)
           if not isinstance(last, (int, float)) or not 0 <= last <= now:
               last = 0
           due = any(not m.get('evidence_ko') for r in data['rows'] for m in r['matches']) and now-last >= 900
-          data['last_translation_attempt'] = now if due else last
+          data['last_fallback_attempt'] = now if due else last
           p.write_text(json.dumps(data, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               print('needed=' + str(due).lower(), file=f)
@@ -75,22 +75,7 @@ jobs:
         if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
         run: |
           python -c "import json; d=json.load(open('site/data.json')); assert isinstance(d.get('rows'),list) and d.get('demo') is False" || cp site/collected.json site/data.json
-          python - <<'PYTHON'
-          import runpy, sys, urllib.error, json
-          sys.argv = ['scripts/sync.py', 'push']
-          try:
-              runpy.run_path('scripts/sync.py', run_name='__main__')
-          except urllib.error.HTTPError as e:
-              try:
-                  data = json.loads(e.read(8192))
-                  for key in ('error', 'reason', 'storage'):
-                      if key in data and isinstance(data[key], str):
-                          print(key + ': ' + data[key][:160])
-              except Exception:
-                  pass
-              print('Publish HTTP status:', e.code)
-              raise SystemExit(1)
-          PYTHON
+          python scripts/sync.py push
       - name: Preserve collected state if publishing failed
         if: ${{ always() && steps.collect.outcome == 'success' && steps.publish.outcome != 'success' }}
         uses: actions/upload-artifact@v4
