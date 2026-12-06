@@ -48,7 +48,7 @@ jobs:
           last = old.get('last_fallback_attempt', 0)
           if not isinstance(last, (int, float)) or not 0 <= last <= now:
               last = 0
-          due = any(not m.get('evidence_ko') for r in data['rows'] for m in r['matches']) and now-last >= 900
+          due = any(not m.get('evidence_ko') or m.get('quality_status') == 'needs_review' for r in data['rows'] for m in r['matches']) and now-last >= 900
           data['last_fallback_attempt'] = now if due else last
           p.write_text(json.dumps(data, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
