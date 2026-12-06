@@ -1,6 +1,11 @@
 name: Update SEC filings
 'on':
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      translation_only:
+        description: "Restore Korean translations without collecting new filings"
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -27,7 +32,11 @@ jobs:
       - name: Collect SEC filings
         id: collect
         run: |
-          python scripts/update.py
+          if [ "${{ inputs.translation_only }}" != "true" ]; then
+            python scripts/update.py
+          else
+            echo "Translation recovery only: existing filings preserved"
+          fi
           cp site/data.json site/collected.json
       - name: Gemini translation
         continue-on-error: true
@@ -37,6 +46,8 @@ jobs:
         run: python scripts/translate_ko.py
       - name: Check untranslated excerpts for fallback
         id: pending
+        env:
+          TRANSLATION_ONLY: ${{ inputs.translation_only }}
         run: |
           python - <<'PYTHON'
           import json, os, time
@@ -48,7 +59,7 @@ jobs:
           last = old.get('last_fallback_attempt', 0)
           if not isinstance(last, (int, float)) or not 0 <= last <= now:
               last = 0
-          due = any(not m.get('evidence_ko') or m.get('quality_status') == 'needs_review' for r in data['rows'] for m in r['matches']) and now-last >= 900
+          due = any(not m.get('evidence_ko') for r in data['rows'] for m in r['matches']) and (now-last >= 900 or os.environ.get('TRANSLATION_ONLY') == 'true')
           data['last_fallback_attempt'] = now if due else last
           p.write_text(json.dumps(data, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
@@ -93,3 +104,4 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python scripts/notify.py
+
