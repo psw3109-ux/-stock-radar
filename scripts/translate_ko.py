@@ -418,9 +418,12 @@ def restore_metadata(data):
     try: old=json.loads(PREVIOUS.read_text(encoding='utf-8'))
     except (OSError,ValueError): return
     before={(r['id'],m['category'],m['evidence']):m for r in old.get('rows',[]) for m in r.get('matches',[])}
+    prior_evidence={(m['category'],m['evidence']):m for m in before.values() if m.get('evidence_ko') and not quality_checks(m['evidence'],m['evidence_ko'])}
     for row in data.get('rows',[]):
         for m in row.get('matches',[]):
             prior=before.get((row['id'],m['category'],m['evidence']),{})
+            if not prior.get('evidence_ko'):
+                prior=prior_evidence.get((m['category'],m['evidence']),prior)
             if not m.get('evidence_ko') and prior.get('evidence_ko'):
                 m['evidence_ko']=prior['evidence_ko']
             if prior.get('evidence_ko')==m.get('evidence_ko'):
@@ -538,6 +541,15 @@ def remember_translation(m, result, model):
         m['translation_error']='candidate_rejected'
         if not m.get('evidence_ko'):
             m['quality_status']='needs_review'; m['quality_checks']=failures
+            # 기존 수치 및 형식 검증을 통과한 후보만 검토 필요 초벌 번역으로 보존.
+            # 금액 단위, 부호, 통화, 부정/조건 등 중요한 오류가 탐지되면 표시하지 않는다.
+            # 엄격한 역할 추출의 불일치만 허용하되 원문 검토가 필요하다.
+            if all(x == 'roles' or x.startswith('unresolved_role:') for x in failures):
+                m['evidence_ko']=result.strip(); m['translation_model']=model
+                m['translation_error']='candidate_needs_review'
+                for k in ('translation_cache_key','quality_key','verified_facts','summary_ko','summary_key'):
+                    m.pop(k,None)
+                return True
         return False
     m.update(evidence_ko=result.strip(),translation_model=model,
              translation_cache_key=cache_key(m,model),quality_status='checks_passed',quality_checks=[])
@@ -636,6 +648,7 @@ def translate_ai(data,limit=None):
     # 새 번역 우선, 기존 Argos/구버전 번역 업그레이드는 후순위.
     new=[p for p in pending if any(not m.get('evidence_ko') or m.get('quality_status')!='checks_passed' for m in p[1])]
     upgrade=[p for p in pending if all(m.get('evidence_ko') and m.get('quality_status')=='checks_passed' for m in p[1])]
+    new.sort(key=lambda p: not any(not m.get('evidence_ko') for m in p[1]))
     selected=interleave(new)+interleave(upgrade)
     attempted=accepted=rejected=0
     for row,todo in selected[:MAX_FILINGS]:
@@ -749,6 +762,8 @@ def fallback(data,limit=None):
         state['argos_pause_until']=time.time()+1800
         print('Argos initialization failed:',type(e).__name__,flush=True)
         commit(data,limit); return
+    deadline=time.monotonic()+MAX_SECONDS
+    pending.sort(key=lambda m: bool(m.get('evidence_ko')))
     for m in interleave(pending)[:MAX_FALLBACK]:
         if time.monotonic()>=deadline: break
         before=copy.deepcopy(data)
