@@ -1,72 +1,271 @@
 name: Update SEC filings
+
 'on':
+  schedule:
+    - cron: '3,18,33,48 * * * *'
   workflow_dispatch:
     inputs:
       translation_only:
-        description: "Restore Korean translations without collecting new filings"
+        description: 'Restore Korean translations without collecting new filings'
         type: boolean
         default: false
+
 permissions:
   contents: read
+
 concurrency:
   group: sec-update
   cancel-in-progress: false
+
 jobs:
   update:
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     env:
       SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
       RADAR_URL: ${{ secrets.RADAR_URL }}
       RADAR_TOKEN: ${{ secrets.RADAR_TOKEN }}
       ARGOS_DEVICE_TYPE: cpu
+      PYTHONUNBUFFERED: '1'
+      TRANSLATION_ONLY: ${{ inputs.translation_only || false }}
+    defaults:
+      run:
+        shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-      - name: Load previous state
+
+      - name: Check configuration and prepare safe snapshot tools
         run: |
-          python scripts/sync.py pull
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          required = ['RADAR_URL', 'RADAR_TOKEN']
+          if os.environ.get('TRANSLATION_ONLY') != 'true':
+              required.append('SEC_USER_AGENT')
+          missing = [k for k in required if not os.environ.get(k, '').strip()]
+          if missing:
+              raise SystemExit('Missing repository secrets: ' + ', '.join(missing))
+          u = urlsplit(os.environ['RADAR_URL'].strip())
+          if u.scheme != 'https' or not u.hostname or u.username or u.password or u.query or u.fragment:
+              raise SystemExit('RADAR_URL must be the HTTPS site base URL')
+          for name in ('sync.py', 'update.py', 'translate_ko.py'):
+              if not Path('scripts', name).is_file():
+                  raise SystemExit('Missing scripts/' + name)
+          Path('site').mkdir(exist_ok=True)
+          PY
+          cat > "$RUNNER_TEMP/radar_state.py" <<'PY'
+          import datetime as dt
+          import json, os, runpy, shutil, sys, time, urllib.error
+          from pathlib import Path
+
+          DATA = Path('site/data.json')
+          PREVIOUS = Path('site/previous.json')
+          COLLECTED = Path('site/collected.json')
+          SAFE = Path('site/last-safe.json')
+          PUBLISHED = Path('site/published.json')
+
+          def read(path, live=True):
+              d = json.loads(path.read_text(encoding='utf-8'))
+              if not isinstance(d, dict) or d.get('demo') is not False or not isinstance(d.get('rows'), list):
+                  raise ValueError('Invalid or demo snapshot')
+              ids = set()
+              for row in d['rows']:
+                  if not isinstance(row, dict) or not isinstance(row.get('id'), str) or row['id'] in ids or not isinstance(row.get('matches'), list) or not all(isinstance(m, dict) for m in row['matches']):
+                      raise ValueError('Invalid or duplicate filing row')
+                  ids.add(row['id'])
+              if len(ids) > 1000:
+                  raise ValueError('Snapshot exceeds 1000 rows')
+              if live or d.get('updated') is not None:
+                  timestamp(d.get('updated'))
+              if d.get('last_collection_attempt') is not None:
+                  timestamp(d['last_collection_attempt'])
+              if len(json.dumps(d, ensure_ascii=False, separators=(',', ':')).encode()) > 8_000_000:
+                  raise ValueError('Snapshot exceeds Worker byte limit')
+              return d
+
+          def timestamp(v):
+              if not isinstance(v, str):
+                  raise ValueError('Missing snapshot timestamp')
+              t = dt.datetime.fromisoformat(v.replace('Z', '+00:00'))
+              if t.tzinfo is None:
+                  raise ValueError('Timestamp has no timezone')
+              return t
+
+          def not_older(new, old):
+              for k in ('updated', 'last_collection_attempt'):
+                  if old.get(k) is not None and (new.get(k) is None or timestamp(new[k]) < timestamp(old[k])):
+                      raise ValueError('Snapshot timestamp regressed: ' + k)
+              if old['rows'] and not new['rows']:
+                  raise ValueError('Refusing to replace nonempty state with empty state')
+
+          def rowsig(d):
+              return {r['id']: len(r['matches']) for r in d['rows']}
+
+          def write(path, d):
+              tmp = path.with_suffix('.tmp')
+              tmp.write_text(json.dumps(d, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
+              tmp.replace(path)
+
+          def sync(mode):
+              if mode == 'push':
+                  read(DATA)
+              for attempt in range(1, 4):
+                  try:
+                      sys.argv = ['scripts/sync.py', mode]
+                      runpy.run_path('scripts/sync.py', run_name='__main__')
+                      if mode == 'pull':
+                          read(DATA, live=False)
+                      return
+                  except urllib.error.HTTPError as e:
+                      code = e.code
+                      # Do not retry authentication, stale snapshot, or rate-limit errors.
+                      print(f'{mode}: HTTP {code} (attempt {attempt})', flush=True)
+                      if code not in (500, 502, 503, 504) or attempt == 3:
+                          try:
+                              body = json.loads(e.read(2048))
+                              safe = {'unauthorized', 'too large', 'invalid JSON', 'invalid state', 'invalid row', 'empty snapshot rejected', 'stale snapshot', 'stale collection attempt', 'storage unavailable'}
+                              reasons = {'d1_binding_missing', 'd1_or_worker_limit', 'snapshot_incomplete', 'snapshot_too_large', 'd1_or_legacy_storage_error'}
+                              print('Worker error:', body.get('error') if body.get('error') in safe else 'unclassified', body.get('reason') if body.get('reason') in reasons else '')
+                          except Exception:
+                              pass
+                          raise SystemExit(f'{mode} failed: HTTP {code}') from None
+                  except (urllib.error.URLError, TimeoutError, ConnectionError):
+                      print(f'{mode}: network failure (attempt {attempt})', flush=True)
+                      if attempt == 3:
+                          raise SystemExit(f'{mode} failed: network') from None
+                  time.sleep(3 * attempt)
+
+          def checkpoint():
+              new = read(DATA)
+              old = read(PREVIOUS, live=False)
+              not_older(new, old)
+              shutil.copyfile(DATA, COLLECTED)
+              shutil.copyfile(DATA, SAFE)
+              print('Collected rows:', len(new['rows']))
+              print('Last collection attempt:', new.get('last_collection_attempt'))
+              print('Collection status:', new.get('collection_status'))
+
+          def guard_translation():
+              old = read(SAFE)
+              try:
+                  new = read(DATA)
+                  not_older(new, old)
+                  if rowsig(new) != rowsig(old):
+                      raise ValueError('Translation changed filing inventory')
+                  # A translation stage must not lose existing translations.
+                  prior = {r['id']: r for r in old['rows']}
+                  for r in new['rows']:
+                      for a, b in zip(prior[r['id']]['matches'], r['matches']):
+                          if a.get('evidence_ko') and not b.get('evidence_ko'):
+                              raise ValueError('Translation removed saved Korean text')
+              except (OSError, ValueError, TypeError, KeyError) as e:
+                  print('::warning::Invalid translation snapshot; restoring last safe state')
+                  shutil.copyfile(SAFE, DATA)
+              else:
+                  shutil.copyfile(DATA, SAFE)
+
+          def pending():
+              d = read(DATA)
+              now = int(time.time())
+              last = d.get('last_fallback_attempt', 0)
+              if not isinstance(last, (int, float)) or not 0 <= last <= now:
+                  last = 0
+              missing = sum(bool(m.get('evidence')) and not m.get('evidence_ko') for r in d['rows'] for m in r['matches'])
+              due = bool(missing) and (now - last >= 900 or os.environ.get('TRANSLATION_ONLY') == 'true')
+              if due:
+                  d['last_fallback_attempt'] = now
+                  write(DATA, d)
+                  shutil.copyfile(DATA, SAFE)
+              with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
+                  print('needed=' + str(due).lower(), file=f)
+              print('Untranslated excerpts:', missing)
+
+          def publish():
+              d = read(DATA)
+              if PUBLISHED.exists() and d == read(PUBLISHED):
+                  print('Snapshot unchanged; skipping duplicate write')
+                  return
+              sync('push')
+              shutil.copyfile(DATA, PUBLISHED)
+
+          commands = {'pull': lambda: sync('pull'), 'checkpoint': checkpoint,
+                      'guard': guard_translation, 'pending': pending, 'publish': publish}
+          if __name__ == '__main__':
+              commands[sys.argv[1]]()
+          PY
+
+      - name: Load previous state
+        id: pull
+        timeout-minutes: 2
+        run: |
+          python "$RUNNER_TEMP/radar_state.py" pull
           cp site/data.json site/previous.json
+
       - name: Collect SEC filings
         id: collect
+        timeout-minutes: 6
         run: |
-          if [ "${{ inputs.translation_only }}" != "true" ]; then
-            python scripts/update.py
+          if [ "$TRANSLATION_ONLY" = 'true' ]; then
+            echo 'Translation recovery only: existing filings preserved'
           else
-            echo "Translation recovery only: existing filings preserved"
+            python scripts/update.py
           fi
-          cp site/data.json site/collected.json
+          python "$RUNNER_TEMP/radar_state.py" checkpoint
+
+      # Publish before any optional translation can fail or time out.
+      - name: Publish collected state (D1 snapshot)
+        id: publish
+        timeout-minutes: 2
+        run: |
+          if [ "$TRANSLATION_ONLY" = 'true' ]; then
+            cp site/collected.json site/published.json
+          else
+            python "$RUNNER_TEMP/radar_state.py" publish
+          fi
+
+      - name: Optional Telegram alert
+        if: ${{ success() && steps.publish.outcome == 'success' && !inputs.translation_only }}
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          if [ -n "$TELEGRAM_BOT_TOKEN" ] && [ -n "$TELEGRAM_CHAT_ID" ]; then
+            python scripts/notify.py
+          else
+            echo 'Telegram not configured; skipping'
+          fi
+
       - name: Gemini translation
+        id: gemini
         continue-on-error: true
         timeout-minutes: 3
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-        run: python scripts/translate_ko.py
-      - name: Check untranslated excerpts for fallback
-        id: pending
-        env:
-          TRANSLATION_ONLY: ${{ inputs.translation_only }}
         run: |
-          python - <<'PYTHON'
-          import json, os, time
-          from pathlib import Path
-          p = Path('site/data.json')
-          data = json.loads(p.read_text())
-          old = json.loads(Path('site/previous.json').read_text())
-          now = int(time.time())
-          last = old.get('last_fallback_attempt', 0)
-          if not isinstance(last, (int, float)) or not 0 <= last <= now:
-              last = 0
-          due = any(not m.get('evidence_ko') for r in data['rows'] for m in r['matches']) and (now-last >= 900 or os.environ.get('TRANSLATION_ONLY') == 'true')
-          data['last_fallback_attempt'] = now if due else last
-          p.write_text(json.dumps(data, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
-          with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
-              print('needed=' + str(due).lower(), file=f)
-          PYTHON
-      - uses: actions/cache@v4
+          if [ -n "$GEMINI_API_KEY" ]; then
+            python scripts/translate_ko.py
+          else
+            echo 'Gemini not configured; skipping'
+          fi
+
+      - name: Protect collected state and check untranslated excerpts
+        id: pending
+        run: |
+          python "$RUNNER_TEMP/radar_state.py" guard
+          python "$RUNNER_TEMP/radar_state.py" pending
+
+      - name: Restore Argos cache
         if: steps.pending.outputs.needed == 'true'
+        continue-on-error: true
+        uses: actions/cache@v5
         with:
           path: |
             ~/.cache/pip
@@ -74,34 +273,54 @@ jobs:
             ~/.local/cache/argos-translate
             ~/.local/lib/python3.11/site-packages
           key: argos-ko-v3-${{ runner.os }}
+
       - name: Argos fallback
+        id: argos
         if: steps.pending.outputs.needed == 'true'
         continue-on-error: true
         timeout-minutes: 4
         run: |
-          python -m pip install --user argostranslate
+          if ! python -c 'import argostranslate.translate' >/dev/null 2>&1; then
+            python -m pip install --user argostranslate
+          fi
           python scripts/translate_ko.py --fallback
-      - name: Publish collected state (D1 snapshot)
-        id: publish
-        if: ${{ !cancelled() && steps.collect.outcome == 'success' }}
+
+      - name: Publish translation updates
+        id: final_publish
+        if: ${{ !cancelled() && steps.publish.outcome == 'success' }}
+        timeout-minutes: 2
         run: |
-          python -c "import json; d=json.load(open('site/data.json')); assert isinstance(d.get('rows'),list) and d.get('demo') is False" || cp site/collected.json site/data.json
-          python scripts/sync.py push
-      - name: Preserve collected state if publishing failed
-        if: ${{ always() && steps.collect.outcome == 'success' && steps.publish.outcome != 'success' }}
+          python "$RUNNER_TEMP/radar_state.py" guard
+          python "$RUNNER_TEMP/radar_state.py" publish
+
+      - name: Preserve valid snapshots if publishing failed
+        if: ${{ always() && steps.collect.outcome == 'success' && (steps.publish.outcome != 'success' || steps.final_publish.outcome != 'success') }}
         uses: actions/upload-artifact@v4
+        continue-on-error: true
         with:
           name: unpublished-sec-state-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            site/data.json
             site/collected.json
+            site/last-safe.json
           retention-days: 1
           if-no-files-found: warn
-      - name: Optional Telegram alert
-        if: ${{ steps.publish.outcome == 'success' }}
-        continue-on-error: true
-        env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python scripts/notify.py
 
+      - name: Run summary
+        if: ${{ always() }}
+        env:
+          PULL_RESULT: ${{ steps.pull.outcome }}
+          COLLECT_RESULT: ${{ steps.collect.outcome }}
+          PUBLISH_RESULT: ${{ steps.publish.outcome }}
+          GEMINI_RESULT: ${{ steps.gemini.outcome }}
+          ARGOS_RESULT: ${{ steps.argos.outcome }}
+          FINAL_RESULT: ${{ steps.final_publish.outcome }}
+        run: |
+          {
+            echo '### SEC update results'
+            echo "- Previous state: $PULL_RESULT"
+            echo "- Collection: $COLLECT_RESULT"
+            echo "- Initial publish: $PUBLISH_RESULT"
+            echo "- Gemini: $GEMINI_RESULT"
+            echo "- Argos: $ARGOS_RESULT"
+            echo "- Final publish: $FINAL_RESULT"
+          } >> "$GITHUB_STEP_SUMMARY"
