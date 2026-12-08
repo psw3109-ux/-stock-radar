@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: sec-update
+  group: sec-update-recovery-v2
   cancel-in-progress: false
 
 jobs:
